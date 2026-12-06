@@ -32,11 +32,15 @@ if (isMain) {
       exe: cfg.exe,
       args: cfg.args || [],
       env: cfg.env,
+      port: cfg.port ?? 0,
       windowsHide: Boolean(cfg.windowsHide),
       onShutdown: shutdown,
       healthInfo: async () => {
         const res = await bridge.sendRaw('Target.getTargets', {}, 3000);
-        const infos = res.ok && Array.isArray(res.result?.targetInfos) ? res.result.targetInfos : [];
+        if (!res.ok) {
+          throw new Error(res.error?.message || 'Target.getTargets failed');
+        }
+        const infos = Array.isArray(res.result?.targetInfos) ? res.result.targetInfos : [];
         const page = infos.find((t) => t.type === 'page') || null;
         return {
           service: cfg.serviceName || 'cdp-pool-daemon',
@@ -51,6 +55,12 @@ if (isMain) {
     });
 
     await bridge.sendRaw('Browser.getVersion', {}, 8000);
+    if (Array.isArray(cfg.cookies) && cfg.cookies.length > 0) {
+      const cookieRes = await bridge.sendRaw('Storage.setCookies', { cookies: cfg.cookies }, 5000);
+      if (!cookieRes.ok) {
+        throw new Error(cookieRes.error?.message || 'Storage.setCookies failed');
+      }
+    }
     writeInstanceRecord(
       {
         instanceId,

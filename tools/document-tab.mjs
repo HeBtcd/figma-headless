@@ -1,10 +1,9 @@
 
+import { setTimeout as sleep } from "node:timers/promises";
 import { fileKeyFromUrl } from "./cdp-pipe.mjs";
 
 const EDITOR = /figma\.com\/(?:design|file|board)\/([a-zA-Z0-9]+)/;
 const PLACEHOLDER = /figma\.com\/file\/([a-zA-Z0-9]+)\/?(?:[?#]|$)/;
-
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export function fileKeyOf(url) {
   return fileKeyFromUrl(url);

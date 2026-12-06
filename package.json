@@ -1,6 +1,6 @@
 {
   "name": "figma-headless",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "description": "Playwright-backed headless Figma Desktop & Chromium CDP automation driver and MCP server.",
@@ -25,6 +25,6 @@
     "ws": "^8.23.1"
   },
   "scripts": {
-    "test": "node --test test/*.test.mjs test/cdp-pool/*.test.mjs"
+    "test": "node --test --test-concurrency=1 test/*.test.mjs test/cdp-pool/*.test.mjs"
   }
 }

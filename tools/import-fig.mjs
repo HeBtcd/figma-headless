@@ -1,12 +1,12 @@
 import { existsSync } from "node:fs";
 import { basename, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { setTimeout as sleep } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
 import { parseArgs as nodeParseArgs } from "node:util";
 import { openPipe, fileKeyFromUrl, findDefaultFigmaExe } from "./cdp-pipe.mjs";
 import { awaitDocumentTab, fileKeyOf } from "./document-tab.mjs";
 import { activateSurface, evalFacts, assertActivation, cdpOrThrow } from "./activation.mjs";
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const BROWSER = /figma\.com\/files\//;
 
 function browserScore(url) {
@@ -306,7 +306,7 @@ export async function importFig(pipe, figPath, { into = null, timeoutMs = 180000
   return { url: retargeted.url, fileKey: key, into: folder, name: docName.name, importedName: freshFile ? freshFile.name : null, titles: docName.titles };
 }
 
-const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+const isMain = process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url;
 if (isMain) {
   const { values: options } = nodeParseArgs({ args: process.argv.slice(2), strict: false });
   if (!options.fig) {
@@ -317,7 +317,7 @@ if (isMain) {
   if (!exe) { process.stderr.write("import-fig: Figma.exe not found — pass --exe\n"); process.exit(3); }
   let pipe;
   try {
-    pipe = await openPipe({ exe, attachAttempts: 20, attachDelayMs: 1500 });
+    pipe = await openPipe({ exe });
     const r = await importFig(pipe, String(options.fig), {
       into: options.into ? String(options.into) : null,
       timeoutMs: Number(options.timeout || 180) * 1000,

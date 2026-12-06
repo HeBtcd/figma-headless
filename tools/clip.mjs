@@ -1,17 +1,8 @@
-import { evalFacts, assertActivation } from "./activation.mjs";
+import { setTimeout as sleep } from "node:timers/promises";
+import { evalFacts, assertActivation, encodeNum, finitePositive } from "./activation.mjs";
 import { key } from "./input.mjs";
 
-export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-function finitePositive(value, name) {
-  if (!Number.isFinite(value) || value <= 0) throw new TypeError(`${name} must be finite and positive, got ${value}`);
-  return value;
-}
-
-function encodeNum(value, name) {
-  finitePositive(value, name);
-  return JSON.stringify(value);
-}
+export { sleep };
 
 export async function countChildren(pipe) {
   return evalFacts(pipe, `(()=>window.__figmaPluginApi.currentPage.children.length)()`, 15000);

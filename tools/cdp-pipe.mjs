@@ -2,9 +2,8 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
-  createPipeApi as createPoolPipeApi,
   openPipe as openPoolPipe,
   openSession as openPoolSession,
   ensureDaemon as ensurePoolDaemon,
@@ -15,9 +14,6 @@ import {
   instancesRootDir,
   findDefaultChromiumExe as findPoolChromiumExe,
 } from '../src/cdp-pool/index.mjs';
-
-const FIGMA_TARGET_URLS = ['figma.com/design', 'figma.com/file', 'figma.com/board', 'figma.com'];
-const FIGMA_KEY_PATTERN = '\\/(?:design|file|board)\\/([a-zA-Z0-9]+)';
 
 export function figmaInstancesRootDir(overrideDir = null) {
   return instancesRootDir(overrideDir);
@@ -68,7 +64,7 @@ function killUnmanagedFigma() {
     if (process.platform === 'win32') {
       spawnSync('taskkill', ['/IM', 'Figma.exe', '/T', '/F'], { stdio: 'ignore' });
     } else {
-      spawnSync('pkill', ['-f', 'Figma'], { stdio: 'ignore' });
+      spawnSync('pkill', ['-x', 'Figma'], { stdio: 'ignore' });
     }
   } catch {}
 }
@@ -112,31 +108,12 @@ function figmaSurfaceOpts(opts = {}) {
     rootDir,
     serviceName: opts.serviceName || 'figma-headless-daemon',
     expectedService: opts.expectedService ?? 'figma-headless-daemon',
-    hostEnv: opts.hostEnv || 'FIGMA_CDP_HOST',
-    portEnv: opts.portEnv || 'FIGMA_CDP_PORT',
     findExe: opts.findExe || (engine === 'chromium' ? findDefaultChromiumExe : findDefaultFigmaExe),
     transformLaunchUrl: opts.transformLaunchUrl || (engine === 'chromium' ? (u) => u : toFigmaDeepLink),
     keyFromUrl: opts.keyFromUrl || fileKeyFromUrl,
     keyFromOpts: opts.keyFromOpts || figmaKeyFromOpts,
-    pidFromInfo: opts.pidFromInfo || ((info) => info.browserPid ?? info.figmaPid ?? null),
-    targetUrlIncludes: opts.targetUrlIncludes ?? FIGMA_TARGET_URLS,
-    preferAnyPage: opts.preferAnyPage ?? (engine === 'chromium'),
-    keyPattern: opts.keyPattern || FIGMA_KEY_PATTERN,
-    bootstrapExpr: opts.bootstrapExpr !== undefined ? opts.bootstrapExpr : (engine === 'figma-desktop' ? FIGMA_API_BOOTSTRAP : null),
-    readyExpr: opts.readyExpr !== undefined ? opts.readyExpr : FIGMA_API_READY,
-    settleMs: opts.settleMs !== undefined ? opts.settleMs : (engine === 'chromium' ? 300 : 2500),
     onBeforeLaunch: opts.onBeforeLaunch || (engine === 'figma-desktop' ? () => killUnmanagedFigma() : null),
   };
-}
-
-export function createPipeApi(opts = {}) {
-  return adaptPipe(createPoolPipeApi({
-    ...opts,
-    keyFromUrl: opts.keyFromUrl || fileKeyFromUrl,
-    keyFromOpts: opts.keyFromOpts || figmaKeyFromOpts,
-    pidFromInfo: opts.pidFromInfo || ((info) => info.browserPid ?? info.figmaPid ?? null),
-    targetUrlIncludes: opts.targetUrlIncludes ?? FIGMA_TARGET_URLS,
-  }));
 }
 
 export async function openPipe(opts = {}) {
@@ -289,7 +266,7 @@ export const FIGMA_API_BOOTSTRAP = `(function() {
 export const FIGMA_API_READY =
   `(() => { const a = window.__figmaPluginApi; return !!a && typeof a.getNodeByIdAsync === 'function' && typeof a.loadFontAsync === 'function'; })()`;
 
-const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+const isMain = process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url;
 if (isMain) {
   const args = process.argv.slice(2);
   const opt = {};

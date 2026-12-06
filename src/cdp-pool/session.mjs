@@ -1,10 +1,12 @@
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
+import { WebSocket } from 'ws';
 import { killProcessTree, openPipeWsBridge } from './pipe-ws-bridge.mjs';
 import {
   findDefaultChromiumExe,
@@ -18,10 +20,218 @@ import {
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DAEMON_ENTRY = join(HERE, 'daemon.mjs');
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function defaultKeyFromOpts(opts) {
   return opts?.targetKey ?? opts?.fileKey ?? opts?.key ?? null;
+}
+
+function withTimeout(promise, timeoutMs, label) {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return promise;
+  let timer = null;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`CDP timeout: ${label} (${timeoutMs}ms)`)), timeoutMs);
+      timer.unref?.();
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+function createWsCdpClient(wsUrl) {
+  let ws = null;
+  let connectPromise = null;
+  let nextId = 1;
+  let closed = false;
+  const pending = new Map();
+
+  function failAll(message) {
+    for (const [id, entry] of pending) {
+      clearTimeout(entry.timer);
+      pending.delete(id);
+      entry.resolve({ ok: false, error: { message } });
+    }
+  }
+
+  function ensureOpen() {
+    if (closed) return Promise.reject(new Error('CDP WebSocket client closed'));
+    if (ws && ws.readyState === WebSocket.OPEN) return Promise.resolve(ws);
+    if (connectPromise) return connectPromise;
+    connectPromise = new Promise((resolveConn, rejectConn) => {
+      const sock = new WebSocket(wsUrl);
+      const onError = (err) => {
+        sock.removeListener('open', onOpen);
+        connectPromise = null;
+        const msg = err?.message || String(err);
+        failAll(msg);
+        rejectConn(new Error(msg));
+      };
+      const onOpen = () => {
+        sock.removeListener('error', onError);
+        ws = sock;
+        connectPromise = null;
+        sock.on('message', (data) => {
+          let msg;
+          try {
+            msg = JSON.parse(Buffer.isBuffer(data) ? data.toString('utf8') : String(data));
+          } catch {
+            return;
+          }
+          if (msg?.id !== undefined && pending.has(msg.id)) {
+            const entry = pending.get(msg.id);
+            pending.delete(msg.id);
+            clearTimeout(entry.timer);
+            if (msg.error) entry.resolve({ ok: false, error: msg.error });
+            else entry.resolve({ ok: true, result: msg.result ?? {} });
+          }
+        });
+        sock.on('close', () => {
+          ws = null;
+          failAll('CDP WebSocket closed');
+        });
+        sock.on('error', (err) => {
+          failAll(err?.message || String(err));
+        });
+        resolveConn(sock);
+      };
+      sock.once('error', onError);
+      sock.once('open', onOpen);
+    });
+    return connectPromise;
+  }
+
+  async function send(method, params = {}, sessionId = null, timeoutMs = 10000) {
+    let sock;
+    try {
+      sock = await ensureOpen();
+    } catch (err) {
+      return { ok: false, error: { message: err?.message || String(err) } };
+    }
+    const id = nextId++;
+    const payload = sessionId ? { id, method, params, sessionId } : { id, method, params };
+    return new Promise((resolveRpc) => {
+      let settled = false;
+      const settle = (val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        pending.delete(id);
+        resolveRpc(val);
+      };
+      const timer = setTimeout(() => {
+        settle({ ok: false, error: { message: `CDP timeout: ${method} (${timeoutMs}ms)` } });
+      }, timeoutMs);
+      timer.unref?.();
+      pending.set(id, { resolve: settle, timer });
+      try {
+        sock.send(JSON.stringify(payload), (err) => {
+          if (err) settle({ ok: false, error: { message: err?.message || String(err) } });
+        });
+      } catch (err) {
+        settle({ ok: false, error: { message: err?.message || String(err) } });
+      }
+    });
+  }
+
+  async function sendOrThrow(method, params = {}, sessionId = null, timeoutMs = 10000) {
+    const res = await send(method, params, sessionId, timeoutMs);
+    if (!res.ok) throw new Error(res.error?.message || `${method} failed`);
+    return res.result;
+  }
+
+  async function close() {
+    closed = true;
+    failAll('CDP WebSocket client closed');
+    if (ws) {
+      try { ws.close(); } catch {}
+      ws = null;
+    }
+  }
+
+  return { send, sendOrThrow, close };
+}
+
+function validateAndLoadCookies(cookiesPath) {
+  if (cookiesPath === undefined || cookiesPath === null) return null;
+  if (typeof cookiesPath !== 'string' || !cookiesPath) {
+    throw new TypeError('cookiesPath must be a non-empty string');
+  }
+  if (!existsSync(cookiesPath)) {
+    throw new Error(`cookiesPath file not found: ${cookiesPath}`);
+  }
+  const parsed = JSON.parse(readFileSync(cookiesPath, 'utf8'));
+  if (!Array.isArray(parsed)) {
+    throw new Error(`cookiesPath must contain a JSON array: ${cookiesPath}`);
+  }
+  return parsed;
+}
+
+function prepareLaunchConfig(opts, { engine, instanceId, defaultUserDataDir }) {
+  if (opts.port !== undefined && opts.port !== null) {
+    if (!Number.isInteger(opts.port) || opts.port < 0 || opts.port > 65535) {
+      throw new RangeError(`port must be an integer 0..65535, got ${opts.port}`);
+    }
+  }
+  if (opts.headless !== undefined && opts.headless !== null) {
+    const validHeadless = typeof opts.headless === 'boolean' || opts.headless === 'new' || opts.headless === 'none';
+    if (!validHeadless) {
+      throw new TypeError(`headless must be a boolean, "new", or "none", got ${JSON.stringify(opts.headless)}`);
+    }
+  }
+  if (engine === 'figma-desktop' && (opts.headless === true || opts.headless === 'new')) {
+    throw new Error('headless mode is not supported for engine "figma-desktop"');
+  }
+  if (opts.profileSource !== undefined && opts.profileSource !== null) {
+    if (engine !== 'chromium') {
+      throw new Error('profileSource is only supported for engine "chromium"');
+    }
+    if (typeof opts.profileSource !== 'string' || !opts.profileSource) {
+      throw new TypeError('profileSource must be a non-empty string');
+    }
+    if (!existsSync(opts.profileSource) || !statSync(opts.profileSource).isDirectory()) {
+      throw new Error(`profileSource directory not found: ${opts.profileSource}`);
+    }
+  }
+  const cookies = validateAndLoadCookies(opts.cookiesPath);
+
+  const args = ['--remote-debugging-pipe'];
+  let windowsHide = Boolean(opts.windowsHide);
+  if (engine === 'chromium') {
+    const dir = opts.userDataDir || defaultUserDataDir;
+    mkdirSync(dir, { recursive: true });
+    if (opts.profileSource) {
+      cpSync(opts.profileSource, dir, {
+        recursive: true,
+        force: true,
+        filter: (src) => !/(?:^|[\\/])Singleton(?:Lock|Cookie|Socket)$/i.test(src),
+      });
+    }
+    const wantsHeadless = opts.headless === undefined || opts.headless === null
+      ? true
+      : (opts.headless === true || opts.headless === 'new');
+    if (wantsHeadless) args.push('--headless=new');
+    if (opts.windowsHide === undefined) windowsHide = wantsHeadless;
+    args.push(
+      '--disable-gpu',
+      '--disable-crash-reporter',
+      '--disable-background-networking',
+      '--disable-component-update',
+      '--disable-sync',
+      '--no-first-run',
+      '--no-default-browser-check',
+      `--user-data-dir=${dir}`,
+    );
+  }
+  const launchUrl = opts.url ? (opts.transformLaunchUrl ? opts.transformLaunchUrl(opts.url) : opts.url) : null;
+  if (launchUrl) args.push(launchUrl);
+
+  return {
+    args,
+    port: opts.port ?? 0,
+    windowsHide,
+    cookies,
+  };
 }
 
 function httpRequestJson(url, { method = 'GET', timeoutMs = 2000 } = {}) {
@@ -52,155 +262,29 @@ function httpRequestJson(url, { method = 'GET', timeoutMs = 2000 } = {}) {
   });
 }
 
-function buildLinkPipeApi({
-  link,
-  initialTargetId = null,
-  initialSessionId = null,
-  initialTargetUrl = null,
-  mode = 'pipe',
-  pid = null,
-  instanceId = 'default',
-  engine = 'chromium',
-  keyFromUrl = () => null,
-  keyFromOpts = defaultKeyFromOpts,
-  onClose = null,
-}) {
-  const sessions = new Map();
-  let activeTargetId = initialTargetId;
-  let closed = false;
-
-  if (initialTargetId) {
-    sessions.set(initialTargetId, {
-      targetId: initialTargetId,
-      sessionId: initialSessionId,
-      type: 'page',
-      url: initialTargetUrl || '',
-      targetKey: keyFromUrl(initialTargetUrl),
-    });
-  }
-
-  function resolveSession(opts = null) {
-    const wantedKey = keyFromOpts(opts);
-    if (wantedKey) {
-      for (const s of sessions.values()) {
-        if (s.targetKey === wantedKey) return s;
-      }
-    }
-    if (opts?.targetId && sessions.has(opts.targetId)) {
-      return sessions.get(opts.targetId);
-    }
-    return activeTargetId ? (sessions.get(activeTargetId) ?? null) : null;
-  }
-
-  return {
-    mode: () => mode,
-    pid: () => pid,
-    instanceId: () => instanceId,
-    engine: () => engine,
-    connected: () => !closed && (typeof link.terminal === 'function' ? !link.terminal() : true),
-    targetUrl: (opts = null) => resolveSession(opts)?.url ?? initialTargetUrl,
-    targetKey: (opts = null) => resolveSession(opts)?.targetKey ?? null,
-    fileKey: (opts = null) => resolveSession(opts)?.targetKey ?? null,
-    async listPages() {
-      const res = await link.send('Target.getTargets', {}, 8000, null);
-      if (!res?.ok) return res || { ok: false, error: { message: 'Target.getTargets failed' } };
-      return {
-        ok: true,
-        pages: (res.result?.targetInfos || []).map((t) => ({
-          targetId: t.targetId,
-          type: t.type,
-          url: t.url || '',
-          title: t.title || '',
-        })),
-      };
-    },
-    listSessions() {
-      return {
-        ok: true,
-        activeTargetId,
-        sessions: [...sessions.values()],
-      };
-    },
-    async attachTab(targetId = null, tabOpts = {}) {
-      let tid = targetId;
-      let url = '';
-      if (!tid) {
-        const pages = await this.listPages();
-        const first = pages.pages?.find((p) => p.type === 'page') || pages.pages?.[0];
-        tid = first?.targetId || null;
-        url = first?.url || '';
-      }
-      if (!tid) return { ok: false, error: { message: 'no target to attach' } };
-      if (!sessions.has(tid)) {
-        const res = await link.send('Target.attachToTarget', { targetId: tid, flatten: true }, 8000, null);
-        if (!res?.ok) return res || { ok: false, error: { message: 'attach failed' } };
-        const info = (await this.listPages()).pages?.find((p) => p.targetId === tid);
-        url = info?.url || url;
-        sessions.set(tid, {
-          targetId: tid,
-          sessionId: res.result?.sessionId || null,
-          type: info?.type || 'page',
-          url,
-          targetKey: keyFromUrl(url),
-        });
-      }
-      if (tabOpts.activate !== false) activeTargetId = tid;
-      const rec = sessions.get(tid);
-      return { ok: true, targetId: tid, sessionId: rec.sessionId, url: rec.url, targetKey: rec.targetKey };
-    },
-    async retarget(targetId = null, tabOpts = {}) {
-      return this.attachTab(targetId, { ...tabOpts, activate: true });
-    },
-    async openTab(url, tabOpts = {}) {
-      const cr = await link.send('Target.createTarget', { url }, 10000, null);
-      if (!cr?.ok) return cr || { ok: false, error: { message: 'createTarget failed' } };
-      return this.attachTab(cr.result?.targetId, tabOpts);
-    },
-    async browser(method, params = {}, timeoutMs = 10000) {
-      return link.send(method, params, timeoutMs, null);
-    },
-    async cdp(method, params = {}, optsOrTimeout = {}) {
-      const timeoutMs = typeof optsOrTimeout === 'number' ? optsOrTimeout : (optsOrTimeout?.timeoutMs ?? 10000);
-      const sess = resolveSession(typeof optsOrTimeout === 'object' ? optsOrTimeout : null);
-      const sid = (typeof optsOrTimeout === 'object' ? optsOrTimeout?.sessionId : null) ?? sess?.sessionId ?? null;
-      return link.send(method, params, timeoutMs, sid);
-    },
-    async evaluate(expression, optsOrTimeout = {}) {
-      const timeoutMs = typeof optsOrTimeout === 'number' ? optsOrTimeout : (optsOrTimeout?.timeoutMs ?? 60000);
-      const sess = resolveSession(typeof optsOrTimeout === 'object' ? optsOrTimeout : null);
-      const res = await link.send(
-        'Runtime.evaluate',
-        { expression, awaitPromise: true, returnByValue: true },
-        timeoutMs,
-        sess?.sessionId ?? null,
-      );
-      if (!res?.ok) return res;
-      if (res.result?.exceptionDetails) {
-        return { ok: false, error: res.result.exceptionDetails };
-      }
-      return { ok: true, result: res.result?.result ?? res.result };
-    },
-    async close() {
-      closed = true;
-      if (typeof onClose === 'function') await onClose();
-    },
-  };
-}
-
 async function buildPlaywrightPipeApi({
   browser,
+  wsEndpoint = null,
   mode = 'pipe',
   pid = null,
   instanceId = 'default',
   engine = 'chromium',
+  reused = false,
   keyFromUrl = () => null,
   keyFromOpts = defaultKeyFromOpts,
   onClose = null,
 }) {
   const browserSession = await browser.newBrowserCDPSession();
   const targetSessions = new Map();
+  let wsClient = null;
   let activeTargetId = null;
   let closed = false;
+
+  function ensureWsClient() {
+    if (!wsEndpoint) return null;
+    if (!wsClient) wsClient = createWsCdpClient(wsEndpoint);
+    return wsClient;
+  }
 
   async function syncTargets() {
     const pages = browser.contexts().flatMap((c) => c.pages());
@@ -224,7 +308,7 @@ async function buildPlaywrightPipeApi({
       const url = infoRes?.targetInfo?.url || page.url() || '';
       targetSessions.set(targetId, {
         targetId,
-        sessionId: targetId,
+        sessionId: cdpSession._guid || targetId,
         page,
         cdpSession,
         type: infoRes?.targetInfo?.type || 'page',
@@ -239,6 +323,24 @@ async function buildPlaywrightPipeApi({
       });
       if (!activeTargetId) activeTargetId = targetId;
     }
+
+    const hasRawTargets = [...targetSessions.values()].some((s) => !s.page);
+    if (hasRawTargets) {
+      const targetsRes = await browserSession.send('Target.getTargets').catch(() => null);
+      const byId = new Map((targetsRes?.targetInfos || []).map((t) => [t.targetId, t]));
+      for (const [tid, entry] of targetSessions) {
+        if (entry.page) continue;
+        const info = byId.get(tid);
+        if (!info) {
+          targetSessions.delete(tid);
+          if (activeTargetId === tid) activeTargetId = targetSessions.keys().next().value ?? null;
+        } else {
+          entry.url = info.url || entry.url;
+          entry.targetKey = keyFromUrl(entry.url);
+        }
+      }
+    }
+
     if (!activeTargetId && targetSessions.size > 0) {
       activeTargetId = targetSessions.keys().next().value;
     }
@@ -253,9 +355,16 @@ async function buildPlaywrightPipeApi({
       for (const entry of targetSessions.values()) {
         if (entry.targetKey === wantedKey) return entry;
       }
+      return null;
     }
-    if (opts?.targetId && targetSessions.has(opts.targetId)) {
-      return targetSessions.get(opts.targetId);
+    if (opts?.sessionId) {
+      for (const entry of targetSessions.values()) {
+        if (entry.sessionId === opts.sessionId) return entry;
+      }
+      return null;
+    }
+    if (opts?.targetId) {
+      return targetSessions.get(opts.targetId) ?? null;
     }
     if (activeTargetId && targetSessions.has(activeTargetId)) {
       return targetSessions.get(activeTargetId);
@@ -281,6 +390,7 @@ async function buildPlaywrightPipeApi({
     pid: () => pid,
     instanceId: () => instanceId,
     engine: () => engine,
+    reused: () => Boolean(reused),
     connected: () => !closed && browser.isConnected(),
     targetUrl: readTargetUrl,
     targetKey: (opts = null) => keyFromUrl(readTargetUrl(opts)),
@@ -327,12 +437,35 @@ async function buildPlaywrightPipeApi({
         return { ok: true, targetId: tid, sessionId: rec.sessionId, url, targetKey: keyFromUrl(url) };
       }
       if (tid) {
-        const attached = await browserSession.send('Target.attachToTarget', { targetId: tid, flatten: true }).catch(() => null);
-        if (!attached?.sessionId) return { ok: false, error: { message: `Target not found: ${tid}` } };
+        const ws = ensureWsClient();
+        if (!ws) {
+          return { ok: false, error: { message: `Cannot attach non-Playwright target ${tid} without wsEndpoint` } };
+        }
+        const att = await ws.send('Target.attachToTarget', { targetId: tid, flatten: true }, null, 8000);
+        if (!att.ok || !att.result?.sessionId) {
+          return { ok: false, error: { message: att.error?.message || `Target not found: ${tid}` } };
+        }
+        const sessionId = att.result.sessionId;
         const info = (await this.listPages()).pages?.find((p) => p.targetId === tid);
         const url = info?.url || '';
-        if (tabOpts.activate !== false) activeTargetId = tid;
-        return { ok: true, targetId: tid, sessionId: attached.sessionId, url, targetKey: keyFromUrl(url) };
+        const rawSession = {
+          send: (method, params = {}, timeoutMs = 10000) => ws.sendOrThrow(method, params, sessionId, timeoutMs),
+          detach: () => ws.send('Target.detachFromTarget', { sessionId }, null, 2000).catch(() => {}),
+        };
+        targetSessions.set(tid, {
+          targetId: tid,
+          sessionId,
+          page: null,
+          cdpSession: rawSession,
+          type: info?.type || 'page',
+          url,
+          targetKey: keyFromUrl(url),
+        });
+        if (tabOpts.activate !== false) {
+          activeTargetId = tid;
+          await browserSession.send('Target.activateTarget', { targetId: tid }).catch(() => {});
+        }
+        return { ok: true, targetId: tid, sessionId, url, targetKey: keyFromUrl(url) };
       }
       return { ok: false, error: { message: 'no target to attach' } };
     },
@@ -364,9 +497,13 @@ async function buildPlaywrightPipeApi({
         targetKey: keyFromUrl(finalUrl),
       };
     },
-    async browser(method, params = {}) {
+    async browser(method, params = {}, optsOrTimeout = {}) {
+      const timeoutMs = typeof optsOrTimeout === 'number' ? optsOrTimeout : (optsOrTimeout?.timeoutMs ?? 10000);
+      if (wsEndpoint && (method === 'Target.attachToTarget' || method === 'Target.detachFromTarget')) {
+        return ensureWsClient().send(method, params, null, timeoutMs);
+      }
       try {
-        const result = await browserSession.send(method, params);
+        const result = await withTimeout(browserSession.send(method, params), timeoutMs, method);
         return { ok: true, result };
       } catch (err) {
         return { ok: false, error: { message: err?.message || String(err) } };
@@ -374,10 +511,36 @@ async function buildPlaywrightPipeApi({
     },
     async cdp(method, params = {}, optsOrTimeout = {}) {
       const optObj = typeof optsOrTimeout === 'object' && optsOrTimeout ? optsOrTimeout : {};
+      const timeoutMs = typeof optsOrTimeout === 'number' ? optsOrTimeout : (optObj.timeoutMs ?? 10000);
+      if (optObj.sessionId) {
+        await syncTargets();
+        const matched = await resolveTarget({ sessionId: optObj.sessionId });
+        if (matched) {
+          try {
+            const result = await withTimeout(matched.cdpSession.send(method, params, timeoutMs), timeoutMs, method);
+            return { ok: true, result };
+          } catch (err) {
+            return { ok: false, error: { message: err?.message || String(err) } };
+          }
+        }
+        const ws = ensureWsClient();
+        if (ws) {
+          return ws.send(method, params, optObj.sessionId, timeoutMs);
+        }
+        return { ok: false, error: { message: `Unknown sessionId: ${optObj.sessionId}` } };
+      }
+      if (wsEndpoint && (method === 'Target.attachToTarget' || method === 'Target.detachFromTarget')) {
+        return ensureWsClient().send(method, params, null, timeoutMs);
+      }
       const rec = await resolveTarget(optObj);
-      if (!rec) return { ok: false, error: { message: 'no active CDP target' } };
+      if (!rec) {
+        return {
+          ok: false,
+          error: { message: optObj.targetId ? `Target not found: ${optObj.targetId}` : 'no active CDP target' },
+        };
+      }
       try {
-        const result = await rec.cdpSession.send(method, params);
+        const result = await withTimeout(rec.cdpSession.send(method, params, timeoutMs), timeoutMs, method);
         return { ok: true, result };
       } catch (err) {
         return { ok: false, error: { message: err?.message || String(err) } };
@@ -385,14 +548,19 @@ async function buildPlaywrightPipeApi({
     },
     async evaluate(expression, optsOrTimeout = {}) {
       const optObj = typeof optsOrTimeout === 'object' && optsOrTimeout ? optsOrTimeout : {};
+      const timeoutMs = typeof optsOrTimeout === 'number' ? optsOrTimeout : (optObj.timeoutMs ?? 60000);
       const rec = await resolveTarget(optObj);
       if (!rec) return { ok: false, error: { message: 'no active page target' } };
       try {
-        const res = await rec.cdpSession.send('Runtime.evaluate', {
-          expression,
-          awaitPromise: true,
-          returnByValue: true,
-        });
+        const res = await withTimeout(
+          rec.cdpSession.send(
+            'Runtime.evaluate',
+            { expression, awaitPromise: true, returnByValue: true },
+            timeoutMs,
+          ),
+          timeoutMs,
+          'Runtime.evaluate',
+        );
         if (res?.exceptionDetails) {
           return {
             ok: false,
@@ -437,14 +605,11 @@ async function buildPlaywrightPipeApi({
     async close() {
       if (closed) return;
       closed = true;
+      if (wsClient) await wsClient.close().catch(() => {});
       await browserSession.detach().catch(() => {});
       if (typeof onClose === 'function') await onClose();
     },
   };
-}
-
-export function createPipeApi(opts = {}) {
-  return buildLinkPipeApi(opts);
 }
 
 export async function openPipe(opts = {}) {
@@ -454,26 +619,35 @@ export async function openPipe(opts = {}) {
   if (!exe) {
     throw new Error(`Executable not found for engine "${engine}"`);
   }
+  const instanceId = sanitizeInstanceId(opts.instanceId || 'default');
+  const defaultUserDataDir = join(tmpdir(), `fh-pipe-${instanceId}-${process.pid}`);
+  const launch = prepareLaunchConfig(opts, { engine, instanceId, defaultUserDataDir });
+
   if (typeof opts.onBeforeLaunch === 'function') {
     await opts.onBeforeLaunch();
   }
-  const args = ['--remote-debugging-pipe'];
-  if (engine === 'chromium') {
-    const dir = opts.userDataDir || join(tmpdir(), `fh-pipe-${sanitizeInstanceId(opts.instanceId || 'default')}-${process.pid}`);
-    mkdirSync(dir, { recursive: true });
-    args.push('--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check', `--user-data-dir=${dir}`);
-  }
-  const launchUrl = opts.url ? (opts.transformLaunchUrl ? opts.transformLaunchUrl(opts.url) : opts.url) : null;
-  if (launchUrl) args.push(launchUrl);
 
-  const bridge = await openPipeWsBridge({ exe, args, env: opts.env, windowsHide: Boolean(opts.windowsHide) });
+  const bridge = await openPipeWsBridge({
+    exe,
+    args: launch.args,
+    env: opts.env,
+    port: launch.port,
+    windowsHide: launch.windowsHide,
+  });
   try {
+    if (launch.cookies && launch.cookies.length > 0) {
+      const cookieRes = await bridge.sendRaw('Storage.setCookies', { cookies: launch.cookies }, 5000);
+      if (!cookieRes.ok) {
+        throw new Error(cookieRes.error?.message || 'Storage.setCookies failed');
+      }
+    }
     const browser = await chromium.connectOverCDP(bridge.httpEndpoint, { timeout: opts.timeoutMs ?? 20000 });
     return await buildPlaywrightPipeApi({
       browser,
+      wsEndpoint: bridge.wsEndpoint,
       mode: 'pipe',
       pid: bridge.pid,
-      instanceId: opts.instanceId || 'default',
+      instanceId,
       engine,
       keyFromUrl: opts.keyFromUrl || (() => null),
       keyFromOpts: opts.keyFromOpts || defaultKeyFromOpts,
@@ -521,6 +695,12 @@ export async function ensureInstance(opts = {}) {
   const instanceId = sanitizeInstanceId(opts.instanceId || 'default');
   const rootDir = instancesRootDir(opts.rootDir ?? null);
   const host = opts.host || '127.0.0.1';
+  const engine = opts.engine || 'chromium';
+
+  if (opts.takeOver) {
+    await stopInstance({ instanceId, rootDir, host, port: opts.port || null }).catch(() => {});
+  }
+
   const existing = await probeDaemon({
     host,
     port: opts.port || null,
@@ -531,34 +711,44 @@ export async function ensureInstance(opts = {}) {
   if (existing.ok) {
     return { ...existing, mode: 'daemon', reused: true, instanceId };
   }
+  if (opts.port && opts.port > 0) {
+    const portBusy = await httpRequestJson(`http://${host}:${opts.port}/health`, { timeoutMs: 800 });
+    if (portBusy.status !== undefined || (portBusy.error && !/ECONNREFUSED|timeout/i.test(portBusy.error))) {
+      return { ok: false, error: { message: `Requested port ${opts.port} is unavailable (${portBusy.error || `HTTP ${portBusy.status}`})` } };
+    }
+  }
 
-  const engine = opts.engine || 'chromium';
   const findExe = opts.findExe || findDefaultChromiumExe;
   const exe = opts.exe || findExe();
   if (!exe || !existsSync(exe)) {
     return { ok: false, error: { message: `Executable not found for engine "${engine}"` } };
   }
+
+  let launch;
+  try {
+    launch = prepareLaunchConfig(opts, {
+      engine,
+      instanceId,
+      defaultUserDataDir: join(rootDir, `profile-${instanceId}`),
+    });
+  } catch (err) {
+    return { ok: false, error: { message: err?.message || String(err) } };
+  }
+
   if (typeof opts.onBeforeLaunch === 'function') {
     await opts.onBeforeLaunch();
   }
-
-  const args = ['--remote-debugging-pipe'];
-  if (engine === 'chromium') {
-    const dir = opts.userDataDir || join(rootDir, `profile-${instanceId}`);
-    mkdirSync(dir, { recursive: true });
-    args.push('--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check', `--user-data-dir=${dir}`);
-  }
-  const launchUrl = opts.url ? (opts.transformLaunchUrl ? opts.transformLaunchUrl(opts.url) : opts.url) : null;
-  if (launchUrl) args.push(launchUrl);
 
   const cfg = {
     instanceId,
     serviceName: opts.serviceName || 'cdp-pool-daemon',
     engine,
     exe,
-    args,
+    args: launch.args,
+    port: launch.port,
+    cookies: launch.cookies,
     rootDir,
-    windowsHide: Boolean(opts.windowsHide ?? (engine === 'chromium')),
+    windowsHide: launch.windowsHide,
   };
 
   const child = spawn(process.execPath, [DAEMON_ENTRY], {
@@ -574,6 +764,10 @@ export async function ensureInstance(opts = {}) {
 
   const deadline = Date.now() + (opts.timeoutMs ?? 20000);
   while (Date.now() < deadline) {
+    if (!isPidAlive(child.pid)) {
+      removeInstanceRecord(instanceId, rootDir);
+      return { ok: false, error: { message: `Daemon process exited before becoming ready for "${instanceId}"` } };
+    }
     const rec = readInstanceRecord(instanceId, rootDir);
     if (rec?.port) {
       const probed = await probeDaemon({ host, port: rec.port, instanceId, rootDir, timeoutMs: 1500 });
@@ -582,6 +776,7 @@ export async function ensureInstance(opts = {}) {
           return {
             ok: true,
             mode: 'daemon',
+            reused: false,
             instanceId,
             host,
             port: rec.port,
@@ -614,15 +809,18 @@ export async function connectInstance(instanceIdOrOpts = 'default', maybeOpts = 
     throw new Error(`No active daemon found for instance "${instanceId}"`);
   }
   const httpEndpoint = `http://${host}:${port}`;
+  const wsEndpoint = `ws://${host}:${port}/devtools/browser`;
   const browser = await chromium.connectOverCDP(httpEndpoint, { timeout: opts.timeoutMs ?? 15000 });
   const pages = browser.contexts().flatMap((c) => c.pages());
   await Promise.all(pages.map((p) => p.waitForLoadState('domcontentloaded').catch(() => {})));
   return buildPlaywrightPipeApi({
     browser,
+    wsEndpoint,
     mode: 'daemon',
     pid: rec?.browserPid ?? null,
     instanceId,
     engine: rec?.engine ?? opts.engine ?? 'chromium',
+    reused: Boolean(opts.reused),
     keyFromUrl: opts.keyFromUrl || (() => null),
     keyFromOpts: opts.keyFromOpts || defaultKeyFromOpts,
     onClose: async () => {
@@ -663,6 +861,9 @@ export async function openSession(opts = {}) {
   if (opts.attachOnly) {
     return connectInstance(opts);
   }
+  if (opts.persistent === false) {
+    return openPipe(opts);
+  }
   if (opts.takeOver) {
     await stopInstance(opts).catch(() => {});
   }
@@ -670,7 +871,7 @@ export async function openSession(opts = {}) {
   if (!ensured.ok) {
     throw new Error(ensured.error?.message || 'ensureInstance failed');
   }
-  return connectInstance({ ...opts, host: ensured.host, port: ensured.port });
+  return connectInstance({ ...opts, host: ensured.host, port: ensured.port, reused: Boolean(ensured.reused) });
 }
 
 export {

@@ -38,7 +38,17 @@ export function writeInstanceRecord(record, rootDir = null) {
   const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
   const payload = { ...record, instanceId: id, updatedAt: new Date().toISOString() };
   writeFileSync(tmp, JSON.stringify(payload, null, 2) + '\n', 'utf8');
-  renameSync(tmp, target);
+  try {
+    renameSync(tmp, target);
+  } catch (err) {
+    if (err?.code === 'EPERM' || err?.code === 'EACCES' || err?.code === 'EBUSY') {
+      writeFileSync(target, JSON.stringify(payload, null, 2) + '\n', 'utf8');
+      try { unlinkSync(tmp); } catch {}
+    } else {
+      try { unlinkSync(tmp); } catch {}
+      throw err;
+    }
+  }
   return payload;
 }
 
@@ -63,7 +73,6 @@ export function readInstanceRecord(instanceId = 'default', rootDir = null) {
   }
   if (!parsed || typeof parsed !== 'object') return null;
   if (parsed.daemonPid && !isPidAlive(parsed.daemonPid)) {
-    removeInstanceRecord(instanceId, rootDir);
     return null;
   }
   return parsed;

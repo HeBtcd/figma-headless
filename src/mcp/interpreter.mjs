@@ -1,7 +1,9 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import {
+  FIGMA_API_BOOTSTRAP,
   FIGMA_API_READY,
   connectInstance,
   ensureInstance,
@@ -18,7 +20,7 @@ import { sanitizeLockKey, withFigmaLock } from '../../tools/figma-lock.mjs';
 import { importFig } from '../../tools/import-fig.mjs';
 import * as inputTools from '../../tools/input.mjs';
 import { awaitWritable, bootApi, findFigmaExe, selectPageExpression, setupActions } from '../../tools/verbs.mjs';
-import { canonicalJson } from '../core/canonical.mjs';
+import { canonicalJson, isPlainObject } from '../core/canonical.mjs';
 import { extractFileKey } from './parse.mjs';
 
 const DEFAULT_INLINE_LIMIT = 16384;
@@ -53,6 +55,12 @@ export function createArtifactStore({ maxEntries = MAX_ARTIFACTS } = {}) {
   }
 
   function readSlice(id, { offset = 0, limit = 200 } = {}) {
+    if (!Number.isSafeInteger(offset) || offset < 0) {
+      throw makeError('INVALID_RESOURCE_URI', `Artifact offset must be a non-negative integer, got ${offset}`);
+    }
+    if (!Number.isSafeInteger(limit) || limit < 1) {
+      throw makeError('INVALID_RESOURCE_URI', `Artifact limit must be a positive integer, got ${limit}`);
+    }
     const entry = items.get(id);
     if (!entry) return null;
     const start = Math.max(0, Math.min(offset, entry.lines.length));
@@ -74,10 +82,14 @@ export function createArtifactStore({ maxEntries = MAX_ARTIFACTS } = {}) {
   return { put, readSlice };
 }
 
-export function projectToolResult(payload, { op, store, inlineLimitChars = DEFAULT_INLINE_LIMIT, imagePngBase64 = null, summary = null } = {}) {
+export function projectToolResult(payload, { op, store, inlineLimitChars = DEFAULT_INLINE_LIMIT, imagePngBase64 = null, images = [], summary = null } = {}) {
   const content = [];
-  if (imagePngBase64) {
-    content.push({ type: 'image', data: imagePngBase64, mimeType: 'image/png' });
+  const allImages = Array.isArray(images) ? images.filter((x) => typeof x === 'string' && x.length > 0) : [];
+  if (imagePngBase64 && !allImages.includes(imagePngBase64)) {
+    allImages.unshift(imagePngBase64);
+  }
+  for (const b64 of allImages) {
+    content.push({ type: 'image', data: b64, mimeType: 'image/png' });
   }
   const serialized = JSON.stringify(payload);
   if (serialized.length <= inlineLimitChars) {
@@ -131,6 +143,7 @@ function createTabScopedPipe(pipe, tab) {
 export function createMcpRuntime(ports = {}) {
   const inlineLimitChars = ports.inlineLimitChars ?? DEFAULT_INLINE_LIMIT;
   const artifacts = createArtifactStore();
+  const runtimeOwnerId = ports.ownerId ?? `mcp:${process.pid}:${randomUUID()}`;
   const acquireLock = ports.acquireLock ?? ((fn, opts) => withFigmaLock(fn, opts));
   const openDesktop = ports.openFigma ?? openFigma;
   const ensurePoolInstance = ports.ensureInstance ?? ensureInstance;
@@ -153,6 +166,7 @@ export function createMcpRuntime(ports = {}) {
         spawned: false,
         fenceEpoch: 0,
         lastAcceptedFence: -1,
+        lastLockEpoch: -1,
         queue: Promise.resolve(),
         tabs: new Map(),
         activeTabKey: null,
@@ -197,6 +211,7 @@ export function createMcpRuntime(ports = {}) {
 
   if (ports.initialPipe) {
     const ctx = getOrCreateInstance(ports.initialInstanceId || 'default', ports.initialPipe.engine?.() || 'figma-desktop');
+    if (ports.initialInstanceId) defaultInstanceId = ctx.instanceId;
     ctx.pipe = ports.initialPipe;
     const key = ports.initialFileKey ?? ports.initialPipe.fileKey?.() ?? '__initial__';
     upsertTab(ctx, {
@@ -240,8 +255,18 @@ export function createMcpRuntime(ports = {}) {
     return acquireLock(
       async (lockMeta) => {
         const externalEpoch = lockMeta?.fenceEpoch;
-        if (typeof externalEpoch === 'number' && externalEpoch > ctx.fenceEpoch) {
-          ctx.fenceEpoch = externalEpoch;
+        if (typeof externalEpoch === 'number') {
+          if (externalEpoch < ctx.lastLockEpoch) {
+            throw makeError(
+              'STALE_FENCE_EPOCH',
+              `Lock lease epoch ${externalEpoch} is older than last accepted epoch ${ctx.lastLockEpoch}`,
+              { lastAcceptedFence: ctx.lastLockEpoch, externalEpoch, instanceId: ctx.instanceId },
+            );
+          }
+          if (externalEpoch > ctx.lastLockEpoch && externalEpoch > ctx.fenceEpoch) {
+            ctx.fenceEpoch = externalEpoch;
+          }
+          ctx.lastLockEpoch = externalEpoch;
         }
         if (cmdFenceEpoch !== null && cmdFenceEpoch !== undefined && cmdFenceEpoch !== ctx.fenceEpoch) {
           throw makeError(
@@ -250,18 +275,11 @@ export function createMcpRuntime(ports = {}) {
             { currentFenceEpoch: ctx.fenceEpoch, instanceId: ctx.instanceId, reason: ctx.revokedReasons.get(cmdFenceEpoch) ?? 'preempted_or_reset' },
           );
         }
-        if (typeof externalEpoch === 'number' && externalEpoch < ctx.lastAcceptedFence) {
-          throw makeError(
-            'STALE_FENCE_EPOCH',
-            `Lock lease epoch ${externalEpoch} is older than last accepted epoch ${ctx.lastAcceptedFence}`,
-            { lastAcceptedFence: ctx.lastAcceptedFence, externalEpoch, instanceId: ctx.instanceId },
-          );
-        }
         const runningEpoch = ctx.fenceEpoch;
         if (runningEpoch > ctx.lastAcceptedFence) ctx.lastAcceptedFence = runningEpoch;
         return fn(runningEpoch);
       },
-      { label: `figma-mcp:${ctx.instanceId}`, instanceId: ctx.instanceId },
+      { label: `figma-mcp:${ctx.instanceId}`, instanceId: ctx.instanceId, ownerId: runtimeOwnerId },
     );
   }
 
@@ -320,6 +338,25 @@ export function createMcpRuntime(ports = {}) {
       tab = upsertTab(ctx, { key: actualKey, fileKey: actualKey, url, stage: 'Attached' });
     }
     return { pipe, tab, scopedPipe: createTabScopedPipe(pipe, tab), actualKey };
+  }
+
+  async function ensureReadableReady(ctx, expectedFileKey, { requirePluginApi = true } = {}) {
+    const { pipe, tab, scopedPipe, actualKey } = await verifyTargetMatch(ctx, expectedFileKey);
+    if (requirePluginApi) {
+      let readyFacts = await evalFacts(scopedPipe, FIGMA_API_READY, 10000);
+      if (readyFacts.error || readyFacts.result?.value !== true) {
+        await evalFacts(scopedPipe, FIGMA_API_BOOTSTRAP, 20000);
+        readyFacts = await evalFacts(scopedPipe, FIGMA_API_READY, 10000);
+      }
+      if (readyFacts.error || readyFacts.result?.value !== true) {
+        throw makeError(
+          'API_NOT_READY',
+          'Plugin API is not ready on target tab for read inspection.',
+          { details: readyFacts.error ?? readyFacts.result?.value ?? null, currentFenceEpoch: ctx.fenceEpoch },
+        );
+      }
+    }
+    return { pipe, tab, scopedPipe, actualKey };
   }
 
   async function ensureWritableReady(ctx, expectedFileKey) {
@@ -384,7 +421,10 @@ export function createMcpRuntime(ports = {}) {
   function runWithIdempotency(toolName, idempotencyKey, payloadForHash, fn) {
     if (!idempotencyKey) return fn();
     const cacheKey = `${toolName}:${idempotencyKey}`;
-    const fingerprint = sha(canonicalJson(payloadForHash));
+    const hashPayload = isPlainObject(payloadForHash)
+      ? (({ fenceEpoch: _fe, ...rest }) => rest)(payloadForHash)
+      : payloadForHash;
+    const fingerprint = sha(canonicalJson(hashPayload));
     const hit = idempotency.get(cacheKey);
     if (hit) {
       if (hit.fingerprint !== fingerprint) {
@@ -426,9 +466,16 @@ export function createMcpRuntime(ports = {}) {
       const pipe = await ensureLivePipeConnected(ctx);
 
       if (cmd.op === 'actions_list') {
+        const rawOffset = cmd.query.offset ?? cmd.query.cursor ?? 0;
+        const offset = Number(rawOffset);
+        const limit = cmd.query.limit !== undefined ? Number(cmd.query.limit) : 100;
+        if (!Number.isSafeInteger(offset) || offset < 0) {
+          throw makeError('INVALID_FIELD', 'query.offset/cursor must be a non-negative integer');
+        }
+        if (!Number.isSafeInteger(limit) || limit < 1) {
+          throw makeError('INVALID_FIELD', 'query.limit must be a positive integer');
+        }
         const search = typeof cmd.query.search === 'string' ? cmd.query.search : '';
-        const offset = Number.isInteger(cmd.query.offset) ? cmd.query.offset : Number(cmd.query.cursor || 0) || 0;
-        const limit = Number.isInteger(cmd.query.limit) ? cmd.query.limit : 100;
         const tab = activeTabOf(ctx) ?? upsertTab(ctx, { key: '__active__' });
         const scopedPipe = createTabScopedPipe(pipe, tab);
         const setup = await ensureActionsBridge(tab, scopedPipe);
@@ -475,7 +522,8 @@ export function createMcpRuntime(ports = {}) {
       }
 
       const wantKey = cmd.targetKey ?? activeTabOf(ctx)?.fileKey ?? null;
-      const { scopedPipe, actualKey, tab } = await ensureWritableReady(ctx, wantKey);
+      const requirePluginApi = !['action_is_enabled', 'wp_find', 'wp_handles'].includes(cmd.op);
+      const { scopedPipe, actualKey, tab } = await ensureReadableReady(ctx, wantKey, { requirePluginApi });
 
       if (cmd.op === 'doc_summary') {
         const val = await evalOrThrow(
@@ -512,9 +560,9 @@ export function createMcpRuntime(ports = {}) {
           `(async()=>{const f=window.__figmaPluginApi;const sel=${JSON.stringify(nodeId)};const nodes=sel?[await f.getNodeByIdAsync(sel)].filter(Boolean):f.currentPage.children;const renders=[];for(const n of nodes){const png=await n.exportAsync({format:"PNG",constraint:{type:"SCALE",value:${scale}}});renders.push({id:n.id,name:n.name,type:n.type,w:n.width,h:n.height,png_b64:f.base64Encode(png)})}return{file:f.root.name,page:f.currentPage.name,renders}})()`,
           60000,
         );
-        const firstPng = val.renders?.[0]?.png_b64 ?? null;
+        const images = (val.renders || []).map((r) => r?.png_b64).filter((x) => typeof x === 'string' && x.length > 0);
         const stripped = { ...val, renders: (val.renders || []).map(({ png_b64, ...rest }) => rest) };
-        return projectToolResult(stripped, { op: cmd.op, store: artifacts, inlineLimitChars, imagePngBase64: firstPng });
+        return projectToolResult(stripped, { op: cmd.op, store: artifacts, inlineLimitChars, images });
       }
 
       if (cmd.op === 'action_is_enabled') {
@@ -676,6 +724,7 @@ export function createMcpRuntime(ports = {}) {
             }
             ctx.engine = effEngine;
             ctx.pipe = pipe;
+            ctx.spawned = !cmd.forcePipe && pipe.mode?.() === 'daemon' && pipe.reused?.() !== true;
             invalidateHandle(ctx, `session_${cmd.op}`);
 
             let attachedTabId = null;
@@ -684,7 +733,7 @@ export function createMcpRuntime(ports = {}) {
               let found = null;
               while (!found && Date.now() < deadline) {
                 found = await findDocumentTab(pipe, cmd.fileKey);
-                if (!found) await new Promise((r) => setTimeout(r, 1000));
+                if (!found) await sleep(1000);
               }
               if (!found) throw makeError('TAB_NOT_FOUND', `Document tab for ${cmd.fileKey} did not appear within ${cmd.waitMs}ms`);
               await retargetOrThrow(pipe, found.targetId);
@@ -723,13 +772,15 @@ export function createMcpRuntime(ports = {}) {
           if (cmd.op === 'attach') {
             const effEngine = cmd.engine || ctx.engine || 'figma-desktop';
             const exe = cmd.exe ?? (effEngine === 'figma-desktop' ? findFigmaExe() : null);
+            const hadPipe = Boolean(ctx.pipe);
+            const attachOnly = !exe && effEngine === 'figma-desktop';
             const pipe = ctx.pipe ?? await openDesktop({
               instanceId: ctx.instanceId,
               engine: effEngine,
               exe,
               url: cmd.url ?? (cmd.fileKey ? `figma://${cmd.kind}/${cmd.fileKey}` : null),
               ...(cmd.port !== null && cmd.port !== undefined ? { port: cmd.port } : {}),
-              attachOnly: !exe && effEngine === 'figma-desktop',
+              attachOnly,
               takeOver: cmd.takeOver,
               forcePipe: cmd.forcePipe,
             });
@@ -738,6 +789,9 @@ export function createMcpRuntime(ports = {}) {
             }
             ctx.engine = effEngine;
             ctx.pipe = pipe;
+            if (!hadPipe && !attachOnly && !cmd.forcePipe && pipe.mode?.() === 'daemon' && pipe.reused?.() !== true) {
+              ctx.spawned = true;
+            }
 
             let targetId = null;
             if (cmd.fileKey) {
@@ -828,10 +882,10 @@ export function createMcpRuntime(ports = {}) {
               ? `(async()=>{${jobSrc};return typeof __rtJob==='function'?await __rtJob(window.__figmaPluginApi):null})()`
               : `(async()=>{const f=window.__figmaPluginApi;await f.loadAllPagesAsync();const out=[];for(const n of f.currentPage.children){const png=await n.exportAsync({format:"PNG",constraint:{type:"SCALE",value:1}});out.push({id:n.id,name:n.name,png_b64:f.base64Encode(png)})}return{file:f.root.name,renders:out}})()`;
             const val = await evalOrThrow(scoped, expr, p.timeoutMs ?? 120000);
-            const firstPng = val?.renders?.[0]?.png_b64 ?? null;
+            const images = (val?.renders || []).map((r) => r?.png_b64).filter((x) => typeof x === 'string' && x.length > 0);
             return projectToolResult(
               { instanceId: ctx.instanceId, imported, value: val?.renders ? { ...val, renders: val.renders.map(({ png_b64, ...r }) => r) } : val, fenceEpoch: ctx.fenceEpoch },
-              { op: cmd.op, store: artifacts, inlineLimitChars, imagePngBase64: firstPng },
+              { op: cmd.op, store: artifacts, inlineLimitChars, images },
             );
           }
 
@@ -840,9 +894,7 @@ export function createMcpRuntime(ports = {}) {
           if (cmd.op === 'drive') {
             const jobCode = p.jobFile ? readFileSync(resolve(p.jobFile), 'utf8') : p.script;
             const payloadPrefix = p.payload !== undefined ? `window.__rtPayload = ${JSON.stringify(p.payload)};\n` : '';
-            const expr = jobCode.includes('__rtJob')
-              ? `${payloadPrefix}${jobCode}\n;__rtJob(window.__figmaPluginApi)`
-              : `(async function(figma){${payloadPrefix}${jobCode}})(window.__figmaPluginApi)`;
+            const expr = `(async function(figma){${payloadPrefix}${jobCode}\n;if(typeof __rtJob==='function')return await __rtJob(figma);})(window.__figmaPluginApi)`;
             const val = await evalOrThrow(scopedPipe, expr, p.timeoutMs ?? 60000);
             return projectToolResult({ instanceId: ctx.instanceId, fileKey: actualKey, fenceEpoch: ctx.fenceEpoch, value: val }, { op: 'drive', store: artifacts, inlineLimitChars });
           }
@@ -1019,8 +1071,16 @@ export function createMcpRuntime(ports = {}) {
 
     if (parsed.hostname === 'artifact') {
       const id = decodeURIComponent(parsed.pathname.replace(/^\/+/, ''));
-      const offset = Number(parsed.searchParams.get('offset') ?? 0) || 0;
-      const limit = Number(parsed.searchParams.get('limit') ?? 200) || 200;
+      const rawOffset = parsed.searchParams.get('offset');
+      const rawLimit = parsed.searchParams.get('limit');
+      const offset = rawOffset === null ? 0 : (/^\d+$/.test(rawOffset) ? Number(rawOffset) : NaN);
+      const limit = rawLimit === null ? 200 : (/^\d+$/.test(rawLimit) ? Number(rawLimit) : NaN);
+      if (!Number.isSafeInteger(offset) || offset < 0) {
+        throw makeError('INVALID_RESOURCE_URI', `Invalid artifact offset: ${rawOffset}`);
+      }
+      if (!Number.isSafeInteger(limit) || limit < 1) {
+        throw makeError('INVALID_RESOURCE_URI', `Invalid artifact limit: ${rawLimit}`);
+      }
       const slice = artifacts.readSlice(id, { offset, limit });
       if (!slice) throw makeError('RESOURCE_NOT_FOUND', `Artifact not found or evicted: ${id}`);
       return {

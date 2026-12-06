@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { HEADLESS_ROOT, loadHeadlessRuntime, resolveRuntimeFile } from '../tools/runtime-paths.mjs';
 
-test('resolveRuntimeFile resolves local package tools and honors FIGMA_HEADLESS_ROOT / FIGMA_ADAPTER_ROOT', () => {
+test('resolveRuntimeFile resolves local package tools and honors FIGMA_HEADLESS_ROOT', () => {
   const defaultVerbs = resolveRuntimeFile('figma-headless/tools/verbs.mjs', { env: {} });
   assert.equal(defaultVerbs, join(HEADLESS_ROOT, 'tools', 'verbs.mjs'));
   assert.equal(existsSync(defaultVerbs), true);

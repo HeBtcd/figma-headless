@@ -170,13 +170,18 @@ export async function runMcpStdio({
 
   const handler = createMcpHandler({ runtime });
   const rl = createInterface({ input, crlfDelay: Infinity });
+  const inFlight = new Set();
+  let writeChain = Promise.resolve();
 
-  async function writeFrame(obj) {
-    if (!obj) return;
+  function writeFrame(obj) {
+    if (!obj) return Promise.resolve();
     const line = JSON.stringify(obj) + '\n';
-    if (!output.write(line)) {
-      await new Promise((resolveDrain) => output.once('drain', resolveDrain));
-    }
+    const next = writeChain.then(() => {
+      if (output.write(line)) return;
+      return new Promise((resolveDrain) => output.once('drain', resolveDrain));
+    });
+    writeChain = next.catch(() => {});
+    return next;
   }
 
   try {
@@ -186,12 +191,24 @@ export async function runMcpStdio({
       try {
         parsed = JSON.parse(rawLine);
       } catch (err) {
-        await writeFrame(errRpc(null, -32700, `Parse error: ${err instanceof Error ? err.message : String(err)}`));
+        writeFrame(errRpc(null, -32700, `Parse error: ${err instanceof Error ? err.message : String(err)}`));
         continue;
       }
-      const resp = await handler.handleRequest(parsed);
-      await writeFrame(resp);
+      const task = (async () => {
+        const resp = await handler.handleRequest(parsed);
+        await writeFrame(resp);
+      })()
+        .catch((err) => {
+          const id = isPlainObject(parsed) && (typeof parsed.id === 'string' || typeof parsed.id === 'number') ? parsed.id : null;
+          return writeFrame(errRpc(id, -32603, err instanceof Error ? err.message : String(err)));
+        })
+        .finally(() => {
+          inFlight.delete(task);
+        });
+      inFlight.add(task);
     }
+    await Promise.allSettled([...inFlight]);
+    await writeChain;
   } finally {
     rl.close();
     if (redirectConsole) {

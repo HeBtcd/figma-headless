@@ -1,10 +1,16 @@
 #!/usr/bin/env node
+import { createMcpRuntime } from '../src/mcp/interpreter.mjs';
 import { runMcpStdio } from '../src/mcp/server.mjs';
 
-const onSignal = () => {
+const runtime = createMcpRuntime();
+let exiting = false;
+const onSignal = async () => {
+  if (exiting) return;
+  exiting = true;
+  await runtime.dispose().catch(() => {});
   process.exit(0);
 };
 process.once('SIGINT', onSignal);
 process.once('SIGTERM', onSignal);
 
-await runMcpStdio({ redirectConsole: true });
+await runMcpStdio({ runtime, redirectConsole: true });

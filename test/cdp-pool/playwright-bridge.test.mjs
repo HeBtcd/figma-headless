@@ -27,6 +27,7 @@ test('connectSignedElectron drives a --remote-debugging-pipe binary via playwrig
         '--remote-debugging-pipe',
         '--headless=new',
         '--disable-gpu',
+        '--disable-crash-reporter',
         '--no-first-run',
         '--no-default-browser-check',
         `--user-data-dir=${join(scratch, 'profile')}`,
@@ -47,12 +48,12 @@ test('connectSignedElectron drives a --remote-debugging-pipe binary via playwrig
     if (session) await session.close();
     await new Promise((r) => server.close(r));
     await new Promise((r) => setTimeout(r, 400));
-    for (let attempt = 0; attempt < 12; attempt++) {
+    for (let attempt = 0; attempt < 24; attempt++) {
       try {
         rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 250 });
         break;
       } catch (err) {
-        if ((err?.code !== 'EPERM' && err?.code !== 'EBUSY') || attempt === 11) throw err;
+        if ((err?.code !== 'EPERM' && err?.code !== 'EBUSY') || attempt === 23) throw err;
         await new Promise((r) => setTimeout(r, 300));
       }
     }

@@ -191,13 +191,14 @@ test('figma-mcp stdio subprocess handles initialize, tools/list, inspect_live, a
     const lines = res.stdout.trim().split(/\r?\n/);
     assert.equal(lines.length, 4);
     const msgs = lines.map((l) => JSON.parse(l));
+    const byId = Object.fromEntries(msgs.map((m) => [m.id, m]));
 
-    assert.equal(msgs[0].result.protocolVersion, '2025-03-26');
-    assert.equal(msgs[1].result.tools.length, 5);
-    assert.equal(msgs[2].result.isError, false);
-    assert.deepEqual(msgs[2].result.structuredContent.pool, []);
-    assert.equal(msgs[3].result.isError, true);
-    assert.equal(msgs[3].result.structuredContent.code, 'MISSING_FIELD');
+    assert.equal(byId[1].result.protocolVersion, '2025-03-26');
+    assert.equal(byId[2].result.tools.length, 5);
+    assert.equal(byId[3].result.isError, false);
+    assert.deepEqual(byId[3].result.structuredContent.pool, []);
+    assert.equal(byId[4].result.isError, true);
+    assert.equal(byId[4].result.structuredContent.code, 'MISSING_FIELD');
   } finally {
     if (prevInstDir === undefined) delete process.env.FIGMA_HEADLESS_INSTANCES_DIR;
     else process.env.FIGMA_HEADLESS_INSTANCES_DIR = prevInstDir;

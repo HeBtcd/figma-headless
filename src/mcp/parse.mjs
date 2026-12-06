@@ -148,8 +148,22 @@ function parseDocSession(rawArgs) {
   if (rawArgs.waitMs !== undefined && !isPosInt(rawArgs.waitMs)) {
     return fail('INVALID_FIELD', 'Field "waitMs" must be a positive integer');
   }
-  if (rawArgs.port !== undefined && !isNonNegInt(rawArgs.port)) {
-    return fail('INVALID_FIELD', 'Field "port" must be a non-negative integer');
+  if (rawArgs.port !== undefined && (!isNonNegInt(rawArgs.port) || rawArgs.port > 65535)) {
+    return fail('INVALID_FIELD', 'Field "port" must be an integer 0..65535');
+  }
+  for (const strField of ['exe', 'userDataDir', 'profileSource', 'cookiesPath']) {
+    if (rawArgs[strField] !== undefined && !isNonEmptyString(rawArgs[strField])) {
+      return fail('INVALID_FIELD', `Field "${strField}" must be a non-empty string`);
+    }
+  }
+  if (rawArgs.headless !== undefined && typeof rawArgs.headless !== 'boolean' && rawArgs.headless !== 'new' && rawArgs.headless !== 'none') {
+    return fail('INVALID_FIELD', 'Field "headless" must be a boolean, "new", or "none"');
+  }
+  if (rawArgs.takeOver !== undefined && typeof rawArgs.takeOver !== 'boolean') {
+    return fail('INVALID_FIELD', 'Field "takeOver" must be a boolean');
+  }
+  if (rawArgs.forcePipe !== undefined && typeof rawArgs.forcePipe !== 'boolean') {
+    return fail('INVALID_FIELD', 'Field "forcePipe" must be a boolean');
   }
   if (rawArgs.idempotencyKey !== undefined && !isNonEmptyString(rawArgs.idempotencyKey)) {
     return fail('INVALID_FIELD', 'Field "idempotencyKey" must be a non-empty string');
@@ -171,7 +185,7 @@ function parseDocSession(rawArgs) {
       userDataDir: rawArgs.userDataDir ?? null,
       profileSource: rawArgs.profileSource ?? null,
       cookiesPath: rawArgs.cookiesPath ?? null,
-      headless: rawArgs.headless ?? 'new',
+      headless: rawArgs.headless ?? null,
       takeOver: Boolean(rawArgs.takeOver),
       forcePipe: Boolean(rawArgs.forcePipe),
       idempotencyKey: rawArgs.idempotencyKey ?? null,
@@ -296,10 +310,16 @@ function parseWpCall(rawArgs) {
   }
 
   const specs = [];
+  const callAllowed = new Set(['module', 'msource', 'onHandle', 'path', 'args', 'thisArg']);
+  const msourceAllowed = new Set(['source', 'pick']);
   for (let i = 0; i < rawArgs.calls.length; i += 1) {
     const c = rawArgs.calls[i];
     if (!isPlainObject(c) || !isNonEmptyString(c.path)) {
       return fail('INVALID_FIELD', `calls[${i}] must be an object with non-empty "path"`);
+    }
+    const callExtra = Object.keys(c).filter((k) => !callAllowed.has(k));
+    if (callExtra.length > 0) {
+      return fail('UNEXPECTED_PROPERTY', `Unexpected properties in calls[${i}]: ${callExtra.join(', ')}`);
     }
     const targets = ['module', 'msource', 'onHandle'].filter((k) => c[k] !== undefined);
     if (targets.length !== 1) {
@@ -318,6 +338,10 @@ function parseWpCall(rawArgs) {
     } else if (c.msource !== undefined) {
       if (!isPlainObject(c.msource) || !isNonEmptyString(c.msource.source)) {
         return fail('INVALID_FIELD', `calls[${i}].msource requires non-empty "source"`);
+      }
+      const msExtra = Object.keys(c.msource).filter((k) => !msourceAllowed.has(k));
+      if (msExtra.length > 0) {
+        return fail('UNEXPECTED_PROPERTY', `Unexpected properties in calls[${i}].msource: ${msExtra.join(', ')}`);
       }
       spec.m = { source: c.msource.source };
       if (c.msource.pick !== undefined) {

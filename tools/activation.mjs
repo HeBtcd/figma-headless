@@ -2,6 +2,16 @@ const BRAND = Symbol("figma-headless.activation-brand");
 
 const DEFAULT_TTL_MS = 30000;
 
+export function finitePositive(value, name) {
+  if (!Number.isFinite(value) || value <= 0) throw new TypeError(`${name} must be finite and positive, got ${value}`);
+  return value;
+}
+
+export function encodeNum(value, name) {
+  if (!Number.isFinite(value)) throw new TypeError(`${name} must be finite, got ${value}`);
+  return JSON.stringify(value);
+}
+
 export const ACTIVATION_PROBE = `(()=>({
   href: location.href,
   w: window.innerWidth,
@@ -9,6 +19,16 @@ export const ACTIVATION_PROBE = `(()=>({
   hasFocus: document.hasFocus(),
   visibilityState: document.visibilityState
 }))()`;
+
+const ERROR_CTORS = {
+  Error,
+  EvalError,
+  RangeError,
+  ReferenceError,
+  SyntaxError,
+  TypeError,
+  URIError,
+};
 
 export async function evalFacts(pipe, expression, timeoutMs = 20000) {
   let raw;
@@ -18,7 +38,28 @@ export async function evalFacts(pipe, expression, timeoutMs = 20000) {
     return { error: { kind: "transport", evidence: { message: String((e && e.message) || e) } } };
   }
   if (raw && typeof raw === "object" && raw.ok === false) {
-    return { error: { kind: "transport", evidence: { fact: raw } } };
+    const errObj = raw.error;
+    const details = errObj?.details ?? errObj?.exceptionDetails ?? raw.exceptionDetails ?? (errObj?.exceptionId !== undefined ? errObj : null);
+    if (details) {
+      return {
+        error: {
+          kind: "exception",
+          evidence: {
+            message: errObj?.message ?? details.exception?.description ?? details.text ?? null,
+            exceptionDetails: details,
+          },
+        },
+      };
+    }
+    return {
+      error: {
+        kind: "transport",
+        evidence: {
+          message: errObj?.message ?? (typeof errObj === "string" ? errObj : null),
+          fact: raw,
+        },
+      },
+    };
   }
   if (!raw || typeof raw !== "object" || raw.ok !== true || !raw.result || typeof raw.result !== "object") {
     return { error: { kind: "malformed-result", evidence: { raw: raw ?? null } } };
@@ -32,10 +73,32 @@ export async function evalFacts(pipe, expression, timeoutMs = 20000) {
 export async function evalOrThrow(pipe, expression, timeoutMs = 20000) {
   const facts = await evalFacts(pipe, expression, timeoutMs);
   if (facts.error) {
-    const exception = facts.error.evidence?.exceptionDetails?.exception;
-    const detail = exception?.description ?? exception?.value ?? facts.error.evidence?.message ?? facts.error.kind;
-    const err = new Error(String(detail));
+    const details = facts.error.evidence?.exceptionDetails;
+    const exception = details?.exception;
+    const rawDetail =
+      exception?.description ??
+      exception?.value ??
+      details?.text ??
+      facts.error.evidence?.message ??
+      facts.error.evidence?.fact?.error?.message ??
+      facts.error.kind;
+    const rawStr = String(rawDetail);
+    const className =
+      exception?.className ||
+      (/^([A-Za-z_$][\w$]*Error):/.exec(rawStr)?.[1] ?? null);
+    let msg = rawStr;
+    if (className && msg.startsWith(`${className}: `)) {
+      msg = msg.slice(className.length + 2).split(/\r?\n/)[0] || msg;
+    }
+    const Ctor = (className && ERROR_CTORS[className]) || Error;
+    const err = new Ctor(msg);
+    if (className && !(className in ERROR_CTORS)) {
+      err.name = className;
+    }
+    err.kind = facts.error.kind;
     err.facts = facts.error;
+    if (details) err.exceptionDetails = details;
+    if (rawStr !== msg) err.remoteStack = rawStr;
     throw err;
   }
   return facts.result.value;

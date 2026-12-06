@@ -1,14 +1,8 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import { openFigma, findDefaultFigmaExe, FIGMA_API_BOOTSTRAP, FIGMA_API_READY } from "./cdp-pipe.mjs";
-import { evalFacts, evalOrThrow, listPagesOrThrow, retargetOrThrow } from "./activation.mjs";
+import { encodeNum, evalFacts, evalOrThrow, finitePositive, listPagesOrThrow, retargetOrThrow } from "./activation.mjs";
 
-export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-export { evalFacts, evalOrThrow, listPagesOrThrow, retargetOrThrow };
-
-function finitePositive(value, name) {
-  if (!Number.isFinite(value) || value <= 0) throw new TypeError(`${name} must be finite and positive, got ${value}`);
-  return value;
-}
+export { evalFacts, evalOrThrow, listPagesOrThrow, retargetOrThrow, sleep };
 
 export function findFigmaExe() {
   return findDefaultFigmaExe();
@@ -203,11 +197,6 @@ export const ACTION_SETUP_EVAL = `(async () => {
   };
   return { actions: names.length, reused: false };
 })()`;
-
-function encodeNum(value, name) {
-  if (!Number.isFinite(value)) throw new TypeError(`${name} must be finite, got ${value}`);
-  return JSON.stringify(value);
-}
 
 export const ACTION_API_READY = `Boolean(window.__actCli2 && typeof window.__actCli2.fire === 'function')`;
 
