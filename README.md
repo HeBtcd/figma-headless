@@ -24,4 +24,6 @@ npm test
 - `./mcp` (`./src/mcp/server.mjs`): `createMcpHandler`, `runMcpStdio`.
 - `./runtime-paths` (`./tools/runtime-paths.mjs`): `HEADLESS_ROOT`, `resolveRuntimeFile`, `loadHeadlessRuntime`.
 - `./tools/*` (`./tools/*`): direct Figma CDP, lock, input, clip, action, and webpack call utilities.
+- `./playwright` (`./src/cdp-pool/playwright.mjs`): `launchPlaywrightChromium`, `connectSignedElectron`, `connectPlaywright` (`playwright-core` over loopback `--remote-debugging-pipe` bridge).
+- `./pipe-ws-bridge` (`./src/cdp-pool/pipe-ws-bridge.mjs`): `openPipeWsBridge` (fd3/fd4 CDP pipe to `127.0.0.1` HTTP+WS bridge for commercially signed Electron binaries).
 - `./cdp-pool`, `./cdp-pool/cdp`, `./cdp-pool/transport`, `./cdp-pool/daemon`: embedded CDP multi-instance pool, transport, and HTTP daemon.

@@ -19,11 +19,15 @@
     "./cdp-pool": "./src/cdp-pool/index.mjs",
     "./cdp-pool/cdp": "./src/cdp-pool/cdp-pipe.mjs",
     "./cdp-pool/transport": "./src/cdp-pool/transport/index.mjs",
-    "./cdp-pool/daemon": "./src/cdp-pool/daemon.mjs"
+    "./cdp-pool/daemon": "./src/cdp-pool/daemon.mjs",
+    "./playwright": "./src/cdp-pool/playwright.mjs",
+    "./pipe-ws-bridge": "./src/cdp-pool/pipe-ws-bridge.mjs"
   },
   "dependencies": {
     "figma-format": "git+https://github.com/HeBtcd/figma-format.git#v0.1.0",
-    "pngjs": "7.0.0"
+    "playwright-core": "^1.65.2",
+    "pngjs": "7.0.0",
+    "ws": "^8.23.1"
   },
   "scripts": {
     "test": "node --test test/*.test.mjs test/cdp-pool/*.test.mjs"

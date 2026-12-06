@@ -24,3 +24,5 @@ export {
   sanitizeInstanceId,
   writeInstanceRecord,
 } from './registry.mjs';
+export { openPipeWsBridge } from './pipe-ws-bridge.mjs';
+export { launchPlaywrightChromium, connectSignedElectron, connectPlaywright } from './playwright.mjs';
