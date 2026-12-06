@@ -2,16 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { findDefaultChromiumExe } from '../tools/cdp-pipe.mjs';
-import { LIVE_OPS, STATIC_OPS } from '../src/core/protocol.mjs';
 import { createMcpRuntime } from '../src/mcp/interpreter.mjs';
 import { parseToolCall } from '../src/mcp/parse.mjs';
 import { createMcpHandler } from '../src/mcp/server.mjs';
-import { CDP_CONTROL_OPS, LIVE_READ_OPS, MCP_TOOLS } from '../src/mcp/spec.mjs';
+import { DOC_MUTATE_OPS, DOC_SESSION_OPS, LIVE_READ_OPS, MCP_TOOLS } from '../src/mcp/spec.mjs';
 import { lockPathFor, withFigmaLock } from '../tools/figma-lock.mjs';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -56,7 +55,6 @@ function makeFakePipe({ fileKey = 'ABC123DEF', writable = true, connected = true
   let curKey = fileKey;
   let curUrl = `https://www.figma.com/design/${fileKey}/TestDoc`;
   let isConnected = connected;
-  let isWritable = writable;
   return {
     calls,
     setFileKey(k) {
@@ -65,9 +63,6 @@ function makeFakePipe({ fileKey = 'ABC123DEF', writable = true, connected = true
     },
     setConnected(v) {
       isConnected = v;
-    },
-    setWritable(v) {
-      isWritable = v;
     },
     fileKey: () => curKey,
     targetUrl: () => curUrl,
@@ -80,6 +75,13 @@ function makeFakePipe({ fileKey = 'ABC123DEF', writable = true, connected = true
         pages: [{ targetId: 'tab-1', type: 'page', url: curUrl, title: 'TestDoc' }],
       };
     },
+    async listSessions() {
+      return {
+        ok: true,
+        activeTargetId: 'tab-1',
+        sessions: [{ targetId: 'tab-1', sessionId: 's-1', type: 'page', url: curUrl, fileKey: curKey }],
+      };
+    },
     async retarget() {
       return { ok: true, url: curUrl };
     },
@@ -87,24 +89,45 @@ function makeFakePipe({ fileKey = 'ABC123DEF', writable = true, connected = true
       calls.push({ kind: 'browser', method, params });
       return { ok: true, result: { targetInfos: [{ targetId: 'tab-1', type: 'page', url: curUrl }] } };
     },
-    async cdp(method, params) {
-      calls.push({ kind: 'cdp', method, params });
+    async cdp(method, params, opts) {
+      calls.push({ kind: 'cdp', method, params, opts });
       if (method === 'Page.captureScreenshot') return { ok: true, result: { data: 'iVBORw0KGgo=' } };
       return { ok: true, result: { method, echoed: true } };
     },
     async evaluate(expr) {
       calls.push({ kind: 'evaluate', expr });
+      if (expr.includes('setCurrentPageAsync')) {
+        if (expr.includes('__actCli.')) {
+          return { ok: false, error: { message: 'action API not set up' } };
+        }
+        return { ok: true, result: { value: { found: true, page: { id: '0:1', name: 'Page 1' } } } };
+      }
       if (expr.includes('window.__figmaPluginApi') && expr.includes('typeof a.getNodeByIdAsync')) {
-        return { ok: true, result: { value: isWritable } };
+        return { ok: true, result: { value: writable } };
       }
       if (expr.includes('window.__actCli2')) {
         if (expr.includes('actions: names.length')) return { ok: true, result: { value: { actions: 2, reused: false } } };
+        if (expr.includes('__actCli2.names')) return { ok: true, result: { value: ['copy', 'paste'] } };
         return { ok: true, result: { value: { ret: null, threw: null } } };
       }
       if (expr.includes('window.__callCli')) {
         if (expr.includes('__callCli.summary')) return { ok: true, result: { value: { handles: 1 } } };
         if (expr.includes('typeof window.__callCli.call')) return { ok: true, result: { value: true } };
         return { ok: true, result: { value: [{ value: 99 }] } };
+      }
+      if (expr.includes('f.currentPage.children.map') || expr.includes('selection:p.selection')) {
+        return {
+          ok: true,
+          result: {
+            value: {
+              file: 'TestDoc',
+              fileKey: curKey,
+              page: { id: '0:1', name: 'Page 1' },
+              pages: Array.from({ length: 12 }, (_, i) => ({ id: `0:${i + 1}`, name: `Page ${i + 1}` })),
+              selection: [],
+            },
+          },
+        };
       }
       if (expr.includes('typeof __rtPayload') || expr.includes('window.__figmaPluginApi')) {
         return { ok: true, result: { value: { mutated: true } } };
@@ -117,50 +140,40 @@ function makeFakePipe({ fileKey = 'ABC123DEF', writable = true, connected = true
   };
 }
 
-test('MCP surface keeps strict N=6 bijection over all STATIC_OPS and LIVE_OPS', () => {
-  assert.equal(MCP_TOOLS.length, 6);
+test('MCP surface keeps strict N=5 orthogonal live tool contract', () => {
+  assert.equal(MCP_TOOLS.length, 5);
   const byName = Object.fromEntries(MCP_TOOLS.map((t) => [t.name, t]));
   assert.deepEqual(Object.keys(byName), [
-    'inspect_static',
     'inspect_live',
     'doc_session',
     'doc_mutate',
     'wp_call',
-    'cdp_control',
+    'cdp_send',
   ]);
-  assert.equal(byName.inspect_static.annotations.readOnlyHint, true);
-  assert.equal(byName.inspect_static.annotations.openWorldHint, false);
   assert.equal(byName.inspect_live.annotations.readOnlyHint, true);
   assert.equal(byName.doc_session.annotations.destructiveHint, false);
   assert.equal(byName.doc_mutate.annotations.destructiveHint, true);
   assert.equal(byName.wp_call.annotations.destructiveHint, true);
-  assert.equal(byName.cdp_control.annotations.destructiveHint, true);
+  assert.equal(byName.cdp_send.annotations.destructiveHint, true);
 
-  for (const op of STATIC_OPS) {
-    assert.ok(byName.inspect_static.inputSchema.properties.op.enum.includes(op), `missing static op ${op}`);
-  }
-  const coveredLive = new Set([...LIVE_READ_OPS, ...CDP_CONTROL_OPS]);
-  for (const op of LIVE_OPS) {
-    assert.ok(coveredLive.has(op), `missing live op ${op}`);
-  }
+  assert.equal(LIVE_READ_OPS.includes('cdp.fetchLog'), false);
+  assert.equal(DOC_SESSION_OPS.includes('spawn_instance'), true);
+  assert.equal(DOC_MUTATE_OPS.includes('act'), true);
 
-  const parsedDiff = parseToolCall('inspect_static', {
-    op: 'diff',
-    source: { value: { x: 1 } },
-    sourceB: { value: { x: 2 } },
+  const parsedCdp = parseToolCall('cdp_send', {
+    method: 'Runtime.evaluate',
+    params: { expression: '1+1' },
+    sessionId: 'tab-1',
   });
-  assert.equal(parsedDiff.ok, true);
-  assert.equal(parsedDiff.value.cliRequest.op, 'diff');
+  assert.equal(parsedCdp.ok, true);
+  assert.equal(parsedCdp.value.sessionId, 'tab-1');
 });
 
-test('figma-mcp stdio subprocess handles initialize, static tools, lazy schema errors, and strict single-line stdout', async () => {
+test('figma-mcp stdio subprocess handles initialize, tools/list, inspect_live, and strict error envelopes', async () => {
   const scratch = mkdtempSync(join(tmpdir(), 'fh-mcp-e2e-'));
+  const prevInstDir = process.env.FIGMA_HEADLESS_INSTANCES_DIR;
+  process.env.FIGMA_HEADLESS_INSTANCES_DIR = join(scratch, 'instances');
   try {
-    const jsonA = join(scratch, 'a.json');
-    const jsonB = join(scratch, 'b.json');
-    writeFileSync(jsonA, '{"a":1,"b":2}\n');
-    writeFileSync(jsonB, '{"a":1,"b":3}\n');
-
     const res = await runMcpSubprocess([
       {
         jsonrpc: '2.0',
@@ -170,42 +183,44 @@ test('figma-mcp stdio subprocess handles initialize, static tools, lazy schema e
       },
       { jsonrpc: '2.0', method: 'notifications/initialized' },
       { jsonrpc: '2.0', id: 2, method: 'tools/list' },
-      { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'inspect_static', arguments: { op: 'diff', source: jsonA, sourceB: jsonB } } },
-      { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'inspect_static', arguments: { op: 'wasm.diff' } } },
-      { jsonrpc: '2.0', id: 5, method: 'resources/read', params: { uri: 'figma://schema/wasm.diff' } },
+      { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'inspect_live', arguments: { op: 'list_instances' } } },
+      { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'cdp_send', arguments: {} } },
     ]);
 
     assert.equal(res.status, 0, res.stderr);
     const lines = res.stdout.trim().split(/\r?\n/);
-    assert.equal(lines.length, 5);
+    assert.equal(lines.length, 4);
     const msgs = lines.map((l) => JSON.parse(l));
 
     assert.equal(msgs[0].result.protocolVersion, '2025-03-26');
-    assert.equal(msgs[1].result.tools.length, 6);
+    assert.equal(msgs[1].result.tools.length, 5);
     assert.equal(msgs[2].result.isError, false);
-    assert.equal(msgs[2].result.structuredContent.equal, false);
-
+    assert.deepEqual(msgs[2].result.structuredContent.pool, []);
     assert.equal(msgs[3].result.isError, true);
-    assert.equal(msgs[3].result.structuredContent.opSchema.op, 'wasm.diff');
-
-    const schemaJson = JSON.parse(msgs[4].result.contents[0].text);
-    assert.equal(schemaJson.op, 'wasm.diff');
-    assert.equal(schemaJson.variants.length, 4);
+    assert.equal(msgs[3].result.structuredContent.code, 'MISSING_FIELD');
   } finally {
+    if (prevInstDir === undefined) delete process.env.FIGMA_HEADLESS_INSTANCES_DIR;
+    else process.env.FIGMA_HEADLESS_INSTANCES_DIR = prevInstDir;
     rmSync(scratch, { recursive: true, force: true });
   }
 });
 
-test('Axiom A4: oversized responses offload to ArtifactStore resource_link and paginate via resources/read', async () => {
-  const runtime = createMcpRuntime({ inlineLimitChars: 80 });
+test('Oversized live responses offload to ArtifactStore resource_link and paginate via resources/read', async () => {
+  const pipe = makeFakePipe({ fileKey: 'ART123456', writable: true });
+  const runtime = createMcpRuntime({
+    inlineLimitChars: 60,
+    initialPipe: pipe,
+    initialFileKey: 'ART123456',
+    initialWritable: true,
+    acquireLock: (fn) => fn({ fenceEpoch: 0 }),
+  });
   const handler = createMcpHandler({ runtime });
 
-  const big = Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`key_${i}`, `val_${i}`]));
   const callRes = await handler.handleRequest({
     jsonrpc: '2.0',
     id: 10,
     method: 'tools/call',
-    params: { name: 'inspect_static', arguments: { op: 'diff', source: { value: big }, sourceB: { value: { ...big, key_0: 'changed' } } } },
+    params: { name: 'inspect_live', arguments: { op: 'doc_summary' } },
   });
 
   assert.equal(callRes.result.isError, false);
@@ -224,35 +239,13 @@ test('Axiom A4: oversized responses offload to ArtifactStore resource_link and p
   assert.equal(slice1.nextCursor, '5');
 });
 
-test('Axiom A1: inspect_static completes immediately while live lock is blocked', async () => {
-  let releaseLock;
-  const blockedLock = new Promise((r) => {
-    releaseLock = r;
-  });
-  const runtime = createMcpRuntime({
-    acquireLock: async () => blockedLock,
-  });
-  const handler = createMcpHandler({ runtime });
-
-  const res = await handler.handleRequest({
-    jsonrpc: '2.0',
-    id: 20,
-    method: 'tools/call',
-    params: { name: 'inspect_static', arguments: { op: 'hash', source: { value: { ok: true } } } },
-  });
-  assert.equal(res.result.isError, false);
-  assert.equal(typeof res.result.structuredContent.sha256, 'string');
-  releaseLock();
-});
-
-test('Axiom A2 & A3 & A5: fenceEpoch preemption, stage gates, target drift, pipe disconnect, and idempotency', async () => {
+test('FenceEpoch preemption, stage gates, target drift, pipe disconnect, and idempotency', async () => {
   const pipe = makeFakePipe({ fileKey: 'DOC111222', writable: true });
   let lockEpoch = 0;
   const runtime = createMcpRuntime({
     initialPipe: pipe,
     initialFileKey: 'DOC111222',
     initialWritable: true,
-    enableTestHooks: true,
     acquireLock: (fn) => fn({ fenceEpoch: lockEpoch }),
   });
   const handler = createMcpHandler({ runtime });
@@ -291,8 +284,7 @@ test('Axiom A2 & A3 & A5: fenceEpoch preemption, stage gates, target drift, pipe
     },
   });
   assert.equal(okRes.result.isError, false);
-  const evalsAfterFirst = pipe.calls.filter((c) => c.kind === 'evaluate' && c.expr.includes('return 1;')).length;
-  assert.equal(evalsAfterFirst, 1);
+  assert.equal(pipe.calls.filter((c) => c.kind === 'evaluate' && c.expr.includes('return 1;')).length, 1);
 
   const replayRes = await handler.handleRequest({
     jsonrpc: '2.0',
@@ -379,28 +371,27 @@ test('Axiom A2 & A3 & A5: fenceEpoch preemption, stage gates, target drift, pipe
   });
   assert.equal(lostRes.result.isError, true);
   assert.equal(lostRes.result.structuredContent.code, 'TRANSPORT_LOST');
-  assert.equal(runtime._test.getState().stage, 'Detached');
+
+  lockEpoch = 5;
+  const statusRes = await handler.handleRequest({
+    jsonrpc: '2.0',
+    id: 36,
+    method: 'tools/call',
+    params: { name: 'doc_session', arguments: { op: 'status' } },
+  });
+  assert.equal(statusRes.result.isError, false, JSON.stringify(statusRes.result));
+  assert.equal(statusRes.result.structuredContent.stage, 'Detached');
+  assert.equal(statusRes.result.structuredContent.connected, false);
 });
 
-test('All remaining tools work cleanly: inspect_live (image), doc_mutate (act+screenshot & input), wp_call, cdp_control, and figma://actions pagination', async () => {
+test('doc_mutate(act, page), inspect_live, wp_call, and cdp_send(outFile+base64Field) work over single bridge', async () => {
   const scratch = mkdtempSync(join(tmpdir(), 'fh-mcp-act-'));
   try {
-    const actionsPath = join(scratch, 'actions.json');
-    writeFileSync(actionsPath, JSON.stringify({
-      count: 3,
-      actions: {
-        copy: { handler: 'js', team: 'design', isEdit: false },
-        paste: { handler: 'js', team: 'design', isEdit: true },
-        'delete-selection': { handler: 'js', team: 'design', isEdit: true },
-      },
-    }));
-
     const pipe = makeFakePipe({ fileKey: 'LIVEKEY88', writable: true });
     const runtime = createMcpRuntime({
       initialPipe: pipe,
       initialFileKey: 'LIVEKEY88',
       initialWritable: true,
-      actionsPath,
       acquireLock: (fn) => fn({ fenceEpoch: 0 }),
     });
     const handler = createMcpHandler({ runtime });
@@ -422,7 +413,16 @@ test('All remaining tools work cleanly: inspect_live (image), doc_mutate (act+sc
     });
     assert.equal(wpFindRes.result.isError, false);
 
-    const actRes = await handler.handleRequest({
+    const listActRes = await handler.handleRequest({
+      jsonrpc: '2.0',
+      id: 410,
+      method: 'tools/call',
+      params: { name: 'inspect_live', arguments: { op: 'actions_list', query: { search: 'co' } } },
+    });
+    assert.equal(listActRes.result.isError, false);
+    assert.deepEqual(listActRes.result.structuredContent.items, [{ id: 'copy' }]);
+
+    const actWithPageRes = await handler.handleRequest({
       jsonrpc: '2.0',
       id: 42,
       method: 'tools/call',
@@ -431,12 +431,12 @@ test('All remaining tools work cleanly: inspect_live (image), doc_mutate (act+sc
         arguments: {
           op: 'act',
           expectedFileKey: 'LIVEKEY88',
-          params: { action: 'copy', settleMs: 10, screenshot: true },
+          params: { page: 'Page 1', action: 'copy', settleMs: 10, screenshot: true },
         },
       },
     });
-    assert.equal(actRes.result.isError, false);
-    assert.ok(actRes.result.content.some((c) => c.type === 'image' && c.mimeType === 'image/png'));
+    assert.equal(actWithPageRes.result.isError, false, JSON.stringify(actWithPageRes.result));
+    assert.ok(actWithPageRes.result.content.some((c) => c.type === 'image' && c.mimeType === 'image/png'));
 
     const wpRes = await handler.handleRequest({
       jsonrpc: '2.0',
@@ -453,33 +453,31 @@ test('All remaining tools work cleanly: inspect_live (image), doc_mutate (act+sc
     assert.equal(wpRes.result.isError, false);
     assert.equal(wpRes.result.structuredContent.results[0].value, 99);
 
+    const outShot = join(scratch, 'shot.png');
     const cdpRes = await handler.handleRequest({
       jsonrpc: '2.0',
       id: 44,
       method: 'tools/call',
       params: {
-        name: 'cdp_control',
-        arguments: { op: 'cdp.send', method: 'Browser.getVersion', params: {} },
+        name: 'cdp_send',
+        arguments: {
+          method: 'Page.captureScreenshot',
+          params: { format: 'png' },
+          sessionId: 's-1',
+          outFile: outShot,
+          base64Field: 'data',
+        },
       },
     });
     assert.equal(cdpRes.result.isError, false);
-    assert.equal(cdpRes.result.structuredContent.echoed, true);
-
-    const actPage = await handler.handleRequest({
-      jsonrpc: '2.0',
-      id: 45,
-      method: 'resources/read',
-      params: { uri: 'figma://actions?query=e&cursor=0&limit=1' },
-    });
-    const parsedActions = JSON.parse(actPage.result.contents[0].text);
-    assert.equal(parsedActions.total, 2);
-    assert.equal(parsedActions.nextCursor, '1');
+    assert.equal(existsSync(outShot), true);
+    assert.deepEqual([...readFileSync(outShot)], [...Buffer.from('iVBORw0KGgo=', 'base64')]);
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
 });
 
-test('Multi-tab routing (A): concurrent fileKeys on one pipe route independently without detaching siblings', async () => {
+test('Multi-tab routing: concurrent fileKeys on one pipe route independently without detaching siblings', async () => {
   const routed = [];
   const sessions = [
     { targetId: 't-a', sessionId: 's-a', fileKey: 'FILEAAA11', url: 'https://www.figma.com/design/FILEAAA11/DocA' },
@@ -557,7 +555,7 @@ test('Multi-tab routing (A): concurrent fileKeys on one pipe route independently
   assert.equal(wrong.result.structuredContent.code, 'TARGET_DRIFT');
 });
 
-test('Scoped locks (B): distinct instanceIds do not block each other in withFigmaLock', async () => {
+test('Scoped locks: distinct instanceIds do not block each other in withFigmaLock', async () => {
   const lockDir = mkdtempSync(join(tmpdir(), 'fh-locks-'));
   try {
     let enteredSecondWhileFirstHeld = false;
@@ -582,7 +580,7 @@ test('Scoped locks (B): distinct instanceIds do not block each other in withFigm
   }
 });
 
-test('Multi-instance Chromium Web pool (B+C): spawn_instance, open_tab, list_instances, cdp_control, and selective stop_instance via MCP', async () => {
+test('Multi-instance Chromium Web pool: spawn_instance, open_tab, list_instances, cdp_send, and selective stop_instance via MCP', async () => {
   const exe = findDefaultChromiumExe();
   assert.ok(exe, 'Chrome or Edge executable required for MCP pool E2E test');
 
@@ -668,9 +666,8 @@ test('Multi-instance Chromium Web pool (B+C): spawn_instance, open_tab, list_ins
       id: 64,
       method: 'tools/call',
       params: {
-        name: 'cdp_control',
+        name: 'cdp_send',
         arguments: {
-          op: 'cdp.send',
           instanceId: 'mcp-web-1',
           method: 'Runtime.evaluate',
           params: { expression: 'document.title', returnByValue: true },
@@ -694,9 +691,8 @@ test('Multi-instance Chromium Web pool (B+C): spawn_instance, open_tab, list_ins
       id: 66,
       method: 'tools/call',
       params: {
-        name: 'cdp_control',
+        name: 'cdp_send',
         arguments: {
-          op: 'cdp.send',
           instanceId: 'mcp-web-2',
           method: 'Runtime.evaluate',
           params: { expression: 'document.title', returnByValue: true },

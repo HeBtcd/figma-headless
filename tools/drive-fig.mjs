@@ -1,28 +1,18 @@
-import { readFileSync, writeFileSync, mkdirSync, readdirSync, existsSync } from "node:fs";
-import { resolve, join, dirname, basename } from "node:path";
-import { fileURLToPath } from "node:url";
-import { openPipe, FIGMA_API_BOOTSTRAP, FIGMA_API_READY } from "./cdp-pipe.mjs";
+import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
+import { resolve, join, basename } from "node:path";
+import { parseArgs as nodeParseArgs } from "node:util";
+import { openPipe, fileKeyFromUrl, findDefaultFigmaExe, FIGMA_API_BOOTSTRAP, FIGMA_API_READY } from "./cdp-pipe.mjs";
 import { importFig } from "./import-fig.mjs";
 import { documentTabs, findDocumentTab } from "./document-tab.mjs";
-import { parseArgs } from "./lib.mjs";
 import { evalOrThrow, listPagesOrThrow, retargetOrThrow } from "./activation.mjs";
 
-const here = dirname(fileURLToPath(import.meta.url));
-const { options } = parseArgs(process.argv.slice(2));
+const { values: options } = nodeParseArgs({ args: process.argv.slice(2), strict: false });
 const figPath = options.fig ? resolve(String(options.fig)) : null;
 const outDir = options.out ? resolve(String(options.out)) : null;
 const jobFile = options.job ? resolve(String(options.job)) : null;
 const timeoutSec = Number(options.timeout || 600);
 
-const localAppData = process.env.LOCALAPPDATA || "";
-const exe = options.exe
-  ? resolve(String(options.exe))
-  : (() => {
-      const root = join(localAppData, "Figma");
-      const dirs = existsSync(root) ? readdirSync(root).filter((d) => d.startsWith("app-"))
-        .sort((a, b) => b.localeCompare(a, undefined, { numeric: true })) : [];
-      return dirs.map((d) => join(root, d, "Figma.exe")).find(existsSync) ?? null;
-    })();
+const exe = options.exe ? resolve(String(options.exe)) : findDefaultFigmaExe();
 
 if (!figPath || !outDir) {
   process.stderr.write(
@@ -60,7 +50,7 @@ try {
   const wantUrl = options.url ? String(options.url) : null;
   const wantKey = options["file-key"]
     ? String(options["file-key"]).trim()
-    : (wantUrl && (wantUrl.match(/\/(file|design)\/([a-zA-Z0-9]+)/) || [])[2]) || null;
+    : fileKeyFromUrl(wantUrl);
   const wantTitle = options.title ? String(options.title) : basename(figPath).replace(/\.fig$/i, "");
 
   process.stderr.write(`drive-fig: spawn Figma.exe --remote-debugging-pipe${wantUrl ? " <url>" : ""}\n`);

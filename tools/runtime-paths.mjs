@@ -5,45 +5,20 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const HEADLESS_ROOT = resolve(HERE, '..');
 
-function findPackageRoot(pkgName, envKey, probeSubRel, options = {}) {
-  const envVal = options.env ? options.env[envKey] : process.env[envKey];
-  const explicit = options[`${pkgName}Root`];
-  const isSelfHeadless = pkgName === 'figma-headless' || pkgName === 'figma-toolkit/figma-headless';
-  const selfRoot = isSelfHeadless ? HEADLESS_ROOT : null;
-  const repoRoot = options.repoRoot ? resolve(options.repoRoot) : HEADLESS_ROOT;
-  const candidates = [
-    explicit ? resolve(explicit) : null,
-    envVal ? resolve(envVal) : null,
-    selfRoot,
-    join(repoRoot, 'vendor', pkgName),
-    join(repoRoot, '..', pkgName),
-    join(HEADLESS_ROOT, '..', pkgName),
-    join(HEADLESS_ROOT, '..', '..', '..', pkgName),
-  ].filter(Boolean);
-
-  for (const cand of candidates) {
-    if (existsSync(join(cand, probeSubRel))) return cand;
-  }
-  return null;
+function resolveHeadlessRoot(options = {}) {
+  const envVal = options.env ? options.env.FIGMA_HEADLESS_ROOT : process.env.FIGMA_HEADLESS_ROOT;
+  return resolve(envVal || HEADLESS_ROOT);
 }
 
 export function resolveRuntimeFile(relPath, options = {}) {
   const normalizedRel = String(relPath ?? '').replace(/^\/+/, '');
-  for (const prefix of ['figma-headless/', 'figma-toolkit/figma-headless/']) {
-    if (normalizedRel.startsWith(prefix)) {
-      const subRel = normalizedRel.slice(prefix.length);
-      const root = findPackageRoot('figma-headless', 'FIGMA_HEADLESS_ROOT', subRel, options);
-      if (root) return join(root, subRel);
-    }
+  for (const prefix of ['figma-headless/', '']) {
+    if (prefix && !normalizedRel.startsWith(prefix)) continue;
+    const subRel = prefix ? normalizedRel.slice(prefix.length) : normalizedRel;
+    const candidate = join(resolveHeadlessRoot(options), subRel);
+    if (existsSync(candidate)) return candidate;
   }
-  if (normalizedRel.startsWith('figma-adapter/')) {
-    const subRel = normalizedRel.slice('figma-adapter/'.length);
-    const root = findPackageRoot('figma-adapter', 'FIGMA_ADAPTER_ROOT', subRel, options);
-    if (root) return join(root, subRel);
-  }
-  throw new Error(
-    `Runtime file not found: ${normalizedRel}. Ensure workspace/npm dependencies are installed or set FIGMA_HEADLESS_ROOT / FIGMA_ADAPTER_ROOT.`,
-  );
+  throw new Error(`Runtime file not found: ${normalizedRel}`);
 }
 
 export async function loadHeadlessRuntime(options = {}) {

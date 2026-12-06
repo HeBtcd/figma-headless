@@ -1,16 +1,15 @@
 
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { openPipe, FIGMA_API_BOOTSTRAP, FIGMA_API_READY } from "./cdp-pipe.mjs";
+import { parseArgs as nodeParseArgs } from "node:util";
+import { openPipe, fileKeyFromUrl, findDefaultFigmaExe, toFigmaDeepLink, FIGMA_API_BOOTSTRAP, FIGMA_API_READY } from "./cdp-pipe.mjs";
 import { findDocumentTab } from "./document-tab.mjs";
-import { ACTION_API_SETUP, ACTION_API_READY, fireActionExpression, selectPageExpression } from "./action-api.mjs";
-import { parseArgs } from "./lib.mjs";
+import { ACTION_SETUP_EVAL, ACTION_API_READY, fireActionExpression, selectPageExpression } from "./verbs.mjs";
 import { evalOrThrow, retargetOrThrow, activateSurface, cdpOrThrow } from "./activation.mjs";
 import { drag as dragVerb } from "./input.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const TABLE = resolve(HERE, "..", "actions.json");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const note = (msg) => process.stderr.write(`act: ${msg}\n`);
 
@@ -20,7 +19,7 @@ const SCREENSHOT_READY = `(() => {
   return document.querySelectorAll('canvas').length > 0 && (document.body.innerText || '').length > 0;
 })()`;
 
-const { options } = parseArgs(process.argv.slice(2));
+const { values: options } = nodeParseArgs({ args: process.argv.slice(2), strict: false });
 
 const usage = () => {
   process.stderr.write(
@@ -66,15 +65,11 @@ if (options.action !== undefined && options.actions !== undefined) {
   process.exit(2);
 }
 
-const fileKey = (() => {
-  const m = /\/(?:design|file|board)\/([a-zA-Z0-9]+)/.exec(url);
-  return m ? m[1] : null;
-})();
+const fileKey = fileKeyFromUrl(url);
 if (!fileKey) {
   process.stderr.write(`act: not a Figma file url: ${url}\n`);
   process.exit(2);
 }
-
 
 let plan;
 try {
@@ -96,25 +91,6 @@ try {
   process.exit(2);
 }
 
-const table = (() => {
-  try { return JSON.parse(readFileSync(TABLE, "utf8")); } catch { return null; }
-})();
-if (table) {
-  const known = table.actions || {};
-  const unknown = plan.filter((r) => !Object.prototype.hasOwnProperty.call(known, r.action));
-  if (unknown.length) {
-    for (const r of unknown) {
-      const near = Object.keys(known)
-        .filter((k) => k.includes(r.action) || r.action.includes(k))
-        .slice(0, 6);
-      process.stderr.write(
-        `act: unknown action "${r.action}" (not in actions.json${near.length ? `; similar: ${near.join(", ")}` : ""})\n`
-      );
-    }
-    process.exit(2);
-  }
-}
-
 
 const lockModule = process.env.FIGMA_LOCK_MODULE || resolve(HERE, "figma-lock.mjs");
 if (!existsSync(lockModule)) {
@@ -124,22 +100,15 @@ if (!existsSync(lockModule)) {
   );
   process.exit(3);
 }
-const { withFigmaLock, figmaExe } = await import(pathToFileURL(lockModule).href);
+const { withFigmaLock } = await import(pathToFileURL(lockModule).href);
 
-let exe = options.exe ? resolve(String(options.exe)) : null;
+const exe = options.exe ? resolve(String(options.exe)) : findDefaultFigmaExe();
 if (!exe) {
-  try {
-    exe = figmaExe();
-  } catch (e) {
-    process.stderr.write(`act: Figma.exe not found (${e.message}); pass --exe\n`);
-    process.exit(3);
-  }
+  process.stderr.write("act: Figma.exe not found; pass --exe\n");
+  process.exit(3);
 }
 
-const deepLink = (() => {
-  const m = /^https:\/\/(?:www\.)?figma\.com\/(.+)$/.exec(url);
-  return m ? `figma://${m[1]}` : url;
-})();
+const deepLink = toFigmaDeepLink(url);
 
 let outcome;
 let lockTicks = 0;
@@ -173,12 +142,13 @@ try {
         }
         if (!ready) throw new Error(`plugin API not ready (bootstrap said '${verdict}')`);
 
-        const apiSetup = await evalOrThrow(pipe, ACTION_API_SETUP, 30000);
+        const apiSetup = await evalOrThrow(pipe, ACTION_SETUP_EVAL, 30000);
         if (!(await evalOrThrow(pipe, ACTION_API_READY, 10000))) throw new Error("action API setup did not stick");
-        note(`channel ${pipe.targetUrl()} · ${apiSetup.actions} actions · dispatch ${apiSetup.dispatchModule}.${apiSetup.dispatchExport}`);
+        note(`channel ${pipe.targetUrl()} · ${apiSetup.actions} actions`);
 
         if (pageName) {
           const docNow = await evalOrThrow(pipe, selectPageExpression(pageName), 30000);
+          if (docNow && docNow.found === false) throw new Error(`page "${pageName}" not found`);
           note(`current page ${docNow.page ? docNow.page.name : "?"}`);
         }
 

@@ -1,12 +1,13 @@
 
+import { fileKeyFromUrl } from "./cdp-pipe.mjs";
+
 const EDITOR = /figma\.com\/(?:design|file|board)\/([a-zA-Z0-9]+)/;
 const PLACEHOLDER = /figma\.com\/file\/([a-zA-Z0-9]+)\/?(?:[?#]|$)/;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export function fileKeyOf(url) {
-  const m = EDITOR.exec(url ?? "");
-  return m ? m[1] : null;
+  return fileKeyFromUrl(url);
 }
 
 export function isEditorTarget(target) {

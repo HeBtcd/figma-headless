@@ -4,8 +4,6 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  createCdpLink,
-  carrierToLink,
   createPipeApi as createPoolPipeApi,
   openPipe as openPoolPipe,
   openSession as openPoolSession,
@@ -14,6 +12,7 @@ import {
   probeDaemon as probePoolDaemon,
   connectDaemon as connectPoolDaemon,
   listInstances as listPoolInstances,
+  instancesRootDir,
   findDefaultChromiumExe as findPoolChromiumExe,
 } from '../src/cdp-pool/index.mjs';
 
@@ -21,10 +20,7 @@ const FIGMA_TARGET_URLS = ['figma.com/design', 'figma.com/file', 'figma.com/boar
 const FIGMA_KEY_PATTERN = '\\/(?:design|file|board)\\/([a-zA-Z0-9]+)';
 
 export function figmaInstancesRootDir(overrideDir = null) {
-  if (overrideDir) return resolve(overrideDir);
-  if (process.env.FIGMA_HEADLESS_INSTANCES_DIR) return resolve(process.env.FIGMA_HEADLESS_INSTANCES_DIR);
-  const base = process.env.LOCALAPPDATA || process.env.TMPDIR || tmpdir();
-  return join(base, 'figma-headless', 'instances');
+  return instancesRootDir(overrideDir);
 }
 
 export function findDefaultChromiumExe() {
@@ -194,8 +190,6 @@ export async function stopInstance(instanceIdOrOpts = 'default') {
 export function listInstances(opts = {}) {
   return listPoolInstances({ rootDir: figmaInstancesRootDir(opts.rootDir ?? null) });
 }
-
-export { createCdpLink, carrierToLink };
 
 export const FIGMA_API_BOOTSTRAP = `(function() {
   if (window.__figmaPluginApi && typeof window.__figmaPluginApi.getNodeByIdAsync === 'function' && typeof window.__figmaPluginApi.loadFontAsync === 'function') return 'already available';

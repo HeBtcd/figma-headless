@@ -1,10 +1,7 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import {
-  FIGMA_API_BOOTSTRAP,
   FIGMA_API_READY,
   connectInstance,
   ensureInstance,
@@ -13,10 +10,6 @@ import {
   openPipe,
   stopInstance,
 } from '../../tools/cdp-pipe.mjs';
-import { canonicalJson } from '../core/canonical.mjs';
-import { createDispatcher } from '../core/dispatch.mjs';
-import { createRealPorts } from '../cli/main.mjs';
-import { selectPageExpression } from '../../tools/action-api.mjs';
 import { activateSurface, evalFacts, evalOrThrow, retargetOrThrow, useActivation } from '../../tools/activation.mjs';
 import { CALL_API_SETUP, CALL_API_READY, callsExpression, findExpression, handlesExpression } from '../../tools/call-api.mjs';
 import * as clipTools from '../../tools/clip.mjs';
@@ -24,13 +17,10 @@ import { documentTabs, fileKeyOf, findDocumentTab } from '../../tools/document-t
 import { sanitizeLockKey, withFigmaLock } from '../../tools/figma-lock.mjs';
 import { importFig } from '../../tools/import-fig.mjs';
 import * as inputTools from '../../tools/input.mjs';
-import { awaitWritable, bootApi, findFigmaExe, setupActions } from '../../tools/verbs.mjs';
+import { awaitWritable, bootApi, findFigmaExe, selectPageExpression, setupActions } from '../../tools/verbs.mjs';
+import { canonicalJson } from '../core/canonical.mjs';
 import { extractFileKey } from './parse.mjs';
-import { sliceCliOpSchema } from './spec.mjs';
 
-const HERE = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(HERE, '../..');
-const DEFAULT_ACTIONS_PATH = join(REPO_ROOT, 'actions.json');
 const DEFAULT_INLINE_LIMIT = 16384;
 const MAX_ARTIFACTS = 64;
 const MAX_IDEMPOTENCY = 128;
@@ -44,46 +34,6 @@ function makeError(code, message, extra = {}) {
   err.code = code;
   Object.assign(err, extra);
   return err;
-}
-
-function buildActionsTableFromFile(inPath, outPath) {
-  const { value } = JSON.parse(readFileSync(inPath, 'utf8'));
-  const build = (/Figma\/([\d.]+)/.exec(value?.figma?.userAgent || '') || [])[1] ?? null;
-  const actions = {};
-  for (const a of value.actions || []) {
-    actions[a.id] = {
-      handler: a.handler,
-      team: a.team,
-      isEdit: a.isEdit,
-      fullscreen: a.fullscreen,
-      codeName: a.codeName,
-      editorTypes: a.allowedEditorTypes,
-      topLevelModes: a.allowedTopLevelModes,
-    };
-  }
-  const doc = {
-    about: 'Generated from probe-actions output by figma-headless.',
-    figma: build,
-    count: value.count,
-    actions,
-  };
-  if (outPath) {
-    mkdirSync(dirname(resolve(outPath)), { recursive: true });
-    writeFileSync(resolve(outPath), JSON.stringify(doc, null, 1) + '\n');
-  }
-  const jsCount = (value.actions || []).filter((a) => a.handler === 'js').length;
-  return { figma: build, count: value.count, jsCount, nativeCount: (value.count || 0) - jsCount, outPath: outPath ? resolve(outPath) : null, doc };
-}
-
-function readLocalActionsIndex(actionsPath = DEFAULT_ACTIONS_PATH) {
-  if (!existsSync(actionsPath)) return null;
-  try {
-    const raw = JSON.parse(readFileSync(actionsPath, 'utf8'));
-    if (!raw || typeof raw.actions !== 'object') return null;
-    return Object.entries(raw.actions).map(([id, meta]) => ({ id, ...meta }));
-  } catch {
-    return null;
-  }
 }
 
 export function createArtifactStore({ maxEntries = MAX_ARTIFACTS } = {}) {
@@ -181,20 +131,15 @@ function createTabScopedPipe(pipe, tab) {
 export function createMcpRuntime(ports = {}) {
   const inlineLimitChars = ports.inlineLimitChars ?? DEFAULT_INLINE_LIMIT;
   const artifacts = createArtifactStore();
-  const staticPorts = ports.staticPorts ?? createRealPorts(null);
-  const staticDispatcher = createDispatcher(staticPorts);
   const acquireLock = ports.acquireLock ?? ((fn, opts) => withFigmaLock(fn, opts));
   const openDesktop = ports.openFigma ?? openFigma;
   const ensurePoolInstance = ports.ensureInstance ?? ensureInstance;
   const connectPoolInstance = ports.connectInstance ?? connectInstance;
   const stopPoolInstance = ports.stopInstance ?? stopInstance;
   const listPoolInstances = ports.listInstances ?? listInstances;
-  const actionsFilePath = ports.actionsPath ?? DEFAULT_ACTIONS_PATH;
 
   const instances = new Map();
   let defaultInstanceId = 'default';
-  let livePort = ports.livePort ?? null;
-  let liveDispatcher = livePort ? createDispatcher(createRealPorts(livePort)) : null;
   const idempotency = new Map();
 
   function getOrCreateInstance(instanceId = 'default', engine = 'figma-desktop') {
@@ -463,52 +408,6 @@ export function createMcpRuntime(ports = {}) {
     });
   }
 
-  async function runStatic(cmd) {
-    if (cmd.op === 'actions.build_table') {
-      const built = buildActionsTableFromFile(cmd.inPath, cmd.outPath ?? null);
-      return projectToolResult(built, {
-        op: cmd.op,
-        store: artifacts,
-        inlineLimitChars,
-        summary: { figma: built.figma, count: built.count, outPath: built.outPath },
-      });
-    }
-
-    let req = cmd.cliRequest;
-    let managedOutDir = null;
-    if (req.op === 'wasm.carve' && req.outDir === undefined) {
-      managedOutDir = join(tmpdir(), 'figma-headless-mcp-carve', sha(`${req.path}:${Date.now()}`));
-      req = { ...req, outDir: managedOutDir };
-    }
-
-    const resp = await staticDispatcher.dispatch(req);
-    if (!resp.ok) {
-      return {
-        isError: true,
-        content: [
-          {
-            type: 'text',
-            text: JSON.stringify({
-              ok: false,
-              op: cmd.op,
-              kind: resp.kind,
-              error: resp.error,
-              opSchema: sliceCliOpSchema(cmd.op),
-            }),
-          },
-        ],
-      };
-    }
-
-    const payload = managedOutDir ? { ...resp.result, managedSandbox: true } : resp.result;
-    return projectToolResult(payload, {
-      op: cmd.op,
-      store: artifacts,
-      inlineLimitChars,
-      summary: payload && typeof payload === 'object' ? { count: payload.count, byteLength: payload.byteLength } : null,
-    });
-  }
-
   async function runInspectLive(cmd) {
     if (cmd.op === 'list_instances') {
       const pool = listPoolInstances();
@@ -524,28 +423,18 @@ export function createMcpRuntime(ports = {}) {
 
     const ctx = resolveInstance(cmd.instanceId, cmd.targetKey);
     return serializeInstance(ctx, async () => {
-      if (cmd.op === 'cdp.fetchLog' || cmd.op === 'cdp.wsLog') {
-        if (!liveDispatcher) {
-          throw makeError('NO_LIVE_CARRIER', `Op "${cmd.op}" requires a live CDP carrier session`);
-        }
-        const resp = await liveDispatcher.dispatch(cmd.cliRequest);
-        if (!resp.ok) throw makeError(resp.kind || 'CDP_ERROR', resp.error?.message || 'CDP log failed', resp.error);
-        return projectToolResult(resp.result, { op: cmd.op, store: artifacts, inlineLimitChars });
-      }
+      const pipe = await ensureLivePipeConnected(ctx);
 
       if (cmd.op === 'actions_list') {
         const search = typeof cmd.query.search === 'string' ? cmd.query.search : '';
         const offset = Number.isInteger(cmd.query.offset) ? cmd.query.offset : Number(cmd.query.cursor || 0) || 0;
         const limit = Number.isInteger(cmd.query.limit) ? cmd.query.limit : 100;
-        let names = null;
-        if (ctx.pipe) {
-          const tab = activeTabOf(ctx);
-          const scopedPipe = createTabScopedPipe(ctx.pipe, tab);
-          const setup = await ensureActionsBridge(tab ?? upsertTab(ctx, { key: '__active__' }), scopedPipe);
-          const r = await setup.names();
-          if (!r.error) names = (r.result?.value || []).map((id) => ({ id }));
-        }
-        if (!names) names = readLocalActionsIndex(actionsFilePath) || [];
+        const tab = activeTabOf(ctx) ?? upsertTab(ctx, { key: '__active__' });
+        const scopedPipe = createTabScopedPipe(pipe, tab);
+        const setup = await ensureActionsBridge(tab, scopedPipe);
+        const r = await setup.names();
+        if (r.error) throw makeError('ACTION_LIST_FAILED', JSON.stringify(r.error));
+        const names = (r.result?.value || []).map((id) => ({ id }));
         const filtered = search ? names.filter((x) => x.id.toLowerCase().includes(search.toLowerCase())) : names;
         const slice = filtered.slice(offset, offset + limit);
         const nextCursor = offset + slice.length < filtered.length ? String(offset + slice.length) : null;
@@ -555,12 +444,6 @@ export function createMcpRuntime(ports = {}) {
         );
       }
 
-      if (cmd.op === 'instance.info' && liveDispatcher) {
-        const resp = await liveDispatcher.dispatch({ op: 'instance.info' });
-        if (resp.ok) return projectToolResult(resp.result, { op: cmd.op, store: artifacts, inlineLimitChars });
-      }
-
-      const pipe = await ensureLivePipeConnected(ctx);
       if (cmd.op === 'instance.info') {
         const curTab = activeTabOf(ctx);
         return projectToolResult(
@@ -709,6 +592,9 @@ export function createMcpRuntime(ports = {}) {
               headless: cmd.headless,
               takeOver: cmd.takeOver,
             });
+            if (!started?.ok) {
+              throw makeError('SPAWN_FAILED', started?.error?.message || 'spawn_instance failed', started?.error || {});
+            }
             const pipe = await connectPoolInstance({ host: started.host, port: started.port, instanceId: started.instanceId });
             if (ctx.pipe && ctx.pipe !== pipe && typeof ctx.pipe.close === 'function') {
               await ctx.pipe.close().catch(() => {});
@@ -722,7 +608,7 @@ export function createMcpRuntime(ports = {}) {
             const tUrl = pipe.targetUrl?.() ?? cmd.url ?? null;
             let tab = null;
             if (fKey || tUrl) {
-              const sess = typeof pipe.listSessions === 'function' ? await pipe.listSessions().catch(() => null) : null;
+              const sess = typeof pipe.listSessions === 'function' ? await Promise.resolve().then(() => pipe.listSessions()).catch(() => null) : null;
               tab = upsertTab(ctx, {
                 key: fKey || sess?.activeTargetId || '__active__',
                 targetId: sess?.activeTargetId ?? null,
@@ -1077,62 +963,46 @@ export function createMcpRuntime(ports = {}) {
     );
   }
 
-  async function runCdpControl(cmd) {
+  async function runCdpSend(cmd) {
     const ctx = resolveInstance(cmd.instanceId, null);
     return serializeInstance(ctx, () =>
       withFenceGuard(ctx, cmd.fenceEpoch, () =>
-        runWithIdempotency('cdp_control', cmd.idempotencyKey, cmd, async () => {
-          if (liveDispatcher && (!cmd.instanceId || cmd.instanceId === 'default')) {
-            const resp = await liveDispatcher.dispatch(cmd.cliRequest);
-            if (!resp.ok) {
-              return {
-                isError: true,
-                content: [
-                  {
-                    type: 'text',
-                    text: JSON.stringify({
-                      ok: false,
-                      op: cmd.op,
-                      kind: resp.kind,
-                      error: resp.error,
-                      opSchema: sliceCliOpSchema(cmd.op),
-                    }),
-                  },
-                ],
-              };
-            }
-            return projectToolResult(resp.result ?? resp.event ?? resp, {
-              op: cmd.op,
-              store: artifacts,
-              inlineLimitChars,
-            });
-          }
-
+        runWithIdempotency('cdp_send', cmd.idempotencyKey, cmd, async () => {
           const pipe = await ensureLivePipeConnected(ctx);
-          if (cmd.op === 'cdp.send') {
-            const r = await pipe.cdp(cmd.cliRequest.method, cmd.cliRequest.params || {}, cmd.cliRequest.timeoutMs ?? 10000);
-            if (!r || !r.ok) {
-              throw makeError('CDP_ERROR', r?.error?.message || r?.reason || 'CDP call failed', r ?? {});
-            }
-            return projectToolResult(r.result ?? {}, { op: 'cdp.send', store: artifacts, inlineLimitChars });
+          const callOpts = {
+            timeoutMs: cmd.timeoutMs,
+            ...(cmd.sessionId ? { sessionId: cmd.sessionId } : {}),
+          };
+          const r = await pipe.cdp(cmd.method, cmd.params || {}, callOpts);
+          if (!r || !r.ok) {
+            throw makeError('CDP_ERROR', r?.error?.message || r?.reason || 'CDP call failed', r ?? {});
           }
-
-          throw makeError(
-            'NO_LIVE_CARRIER',
-            `CDP op "${cmd.op}" requires a raw CDP carrier (events/fetch/ws stream).`,
-          );
+          const payload = r.result ?? {};
+          if (cmd.outFile) {
+            const absOut = resolve(cmd.outFile);
+            mkdirSync(dirname(absOut), { recursive: true });
+            if (cmd.base64Field) {
+              const b64 = payload[cmd.base64Field];
+              if (typeof b64 !== 'string') {
+                throw makeError('MISSING_BASE64_FIELD', `CDP result missing base64 field "${cmd.base64Field}"`);
+              }
+              writeFileSync(absOut, Buffer.from(b64, 'base64'));
+            } else {
+              writeFileSync(absOut, JSON.stringify(payload, null, 2) + '\n', 'utf8');
+            }
+          }
+          return projectToolResult(payload, { op: 'cdp_send', store: artifacts, inlineLimitChars });
         }),
       ),
     );
   }
 
   async function executeTool(cmd) {
-    if (cmd.tool === 'inspect_static') return runStatic(cmd);
     if (cmd.tool === 'inspect_live') return runInspectLive(cmd);
     if (cmd.tool === 'doc_session') return runDocSession(cmd);
     if (cmd.tool === 'doc_mutate') return runDocMutate(cmd);
     if (cmd.tool === 'wp_call') return runWpCall(cmd);
-    if (cmd.tool === 'cdp_control') return runCdpControl(cmd);
+    if (cmd.tool === 'cdp_send') return runCdpSend(cmd);
     throw makeError('UNKNOWN_TOOL', `Unsupported tool: ${String(cmd.tool)}`);
   }
 
@@ -1147,15 +1017,6 @@ export function createMcpRuntime(ports = {}) {
       throw makeError('UNKNOWN_RESOURCE', `Unsupported URI scheme: ${uriString}`);
     }
 
-    if (parsed.hostname === 'schema') {
-      const op = decodeURIComponent(parsed.pathname.replace(/^\/+/, ''));
-      const def = sliceCliOpSchema(op);
-      if (!def) throw makeError('RESOURCE_NOT_FOUND', `No CLI schema found for op: ${op}`);
-      return {
-        contents: [{ uri: uriString, mimeType: 'application/json', text: JSON.stringify(def, null, 2) }],
-      };
-    }
-
     if (parsed.hostname === 'artifact') {
       const id = decodeURIComponent(parsed.pathname.replace(/^\/+/, ''));
       const offset = Number(parsed.searchParams.get('offset') ?? 0) || 0;
@@ -1167,69 +1028,19 @@ export function createMcpRuntime(ports = {}) {
       };
     }
 
-    if (parsed.hostname === 'actions') {
-      const q = parsed.searchParams.get('query') ?? '';
-      const cursor = Number(parsed.searchParams.get('cursor') ?? 0) || 0;
-      const limit = Math.min(500, Math.max(1, Number(parsed.searchParams.get('limit') ?? 100) || 100));
-      const all = readLocalActionsIndex(actionsFilePath) || [];
-      const filtered = q ? all.filter((a) => a.id.toLowerCase().includes(q.toLowerCase())) : all;
-      const slice = filtered.slice(cursor, cursor + limit);
-      const nextCursor = cursor + slice.length < filtered.length ? String(cursor + slice.length) : null;
-      return {
-        contents: [
-          {
-            uri: uriString,
-            mimeType: 'application/json',
-            text: JSON.stringify({ total: filtered.length, cursor, nextCursor, items: slice }),
-          },
-        ],
-      };
-    }
-
     throw makeError('RESOURCE_NOT_FOUND', `Unknown figma resource: ${uriString}`);
-  }
-
-  function injectTestHooks() {
-    return {
-      getState: (instanceId = defaultInstanceId) => {
-        const ctx = instances.get(instanceId);
-        if (!ctx) return { stage: 'Detached', fenceEpoch: 0, activeFileKey: null };
-        const t = activeTabOf(ctx);
-        return {
-          instanceId: ctx.instanceId,
-          stage: t?.stage ?? 'Detached',
-          fenceEpoch: ctx.fenceEpoch,
-          activeFileKey: t?.fileKey ?? null,
-          tabCount: ctx.tabs.size,
-        };
-      },
-      advanceFenceExternally: (reason = 'external_preempt', instanceId = defaultInstanceId) => {
-        invalidateHandle(getOrCreateInstance(instanceId), reason);
-      },
-      switchTargetExternally: (newFileKey, instanceId = defaultInstanceId) => {
-        const ctx = getOrCreateInstance(instanceId);
-        const t = activeTabOf(ctx);
-        if (t) t.fileKey = newFileKey;
-      },
-      disconnectPipeExternally: (instanceId = defaultInstanceId) => {
-        clearPipeSession(getOrCreateInstance(instanceId), 'external_disconnect');
-      },
-      putArtifact: (value, meta) => artifacts.put(value, meta),
-    };
   }
 
   return Object.freeze({
     executeTool,
     readResource,
     dispose: async () => {
-      if (livePort && typeof livePort.dispose === 'function') await livePort.dispose().catch(() => {});
       for (const ctx of instances.values()) {
         if (ctx.pipe && typeof ctx.pipe.close === 'function') await ctx.pipe.close().catch(() => {});
         if (ctx.spawned) await stopPoolInstance({ instanceId: ctx.instanceId }).catch(() => {});
         clearPipeSession(ctx, 'disposed');
       }
     },
-    ...(ports.enableTestHooks ? { _test: injectTestHooks() } : {}),
   });
 }
 

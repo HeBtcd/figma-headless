@@ -1,19 +1,18 @@
-export * from './transport/index.mjs';
+export { createDecoderState, decodeFrames, encodeFrame } from './frame.mjs';
+export { openPipeWsBridge, killProcessTree } from './pipe-ws-bridge.mjs';
+export { launchPlaywrightChromium, connectSignedElectron } from './playwright.mjs';
 export {
-  createCdpLink,
+  createPipeApi,
   openPipe,
   openSession,
-  ensureDaemon,
-  stopDaemon,
-  probeDaemon,
-  connectDaemon,
   ensureInstance,
   connectInstance,
   stopInstance,
-  listInstances,
-  createPipeApi,
-  carrierToLink,
-} from './cdp-pipe.mjs';
+  ensureDaemon,
+  connectDaemon,
+  stopDaemon,
+  probeDaemon,
+} from './session.mjs';
 export {
   findDefaultChromiumExe,
   instancesRootDir,
@@ -23,6 +22,5 @@ export {
   removeInstanceRecord,
   sanitizeInstanceId,
   writeInstanceRecord,
+  listInstances,
 } from './registry.mjs';
-export { openPipeWsBridge } from './pipe-ws-bridge.mjs';
-export { launchPlaywrightChromium, connectSignedElectron, connectPlaywright } from './playwright.mjs';

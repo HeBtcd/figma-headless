@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 
 export function sanitizeInstanceId(id = 'default') {
   const raw = String(id || 'default').trim();
@@ -11,8 +11,9 @@ export function sanitizeInstanceId(id = 'default') {
 export function instancesRootDir(overrideDir = null) {
   if (overrideDir) return resolve(overrideDir);
   if (process.env.CDP_POOL_INSTANCES_DIR) return resolve(process.env.CDP_POOL_INSTANCES_DIR);
+  if (process.env.FIGMA_HEADLESS_INSTANCES_DIR) return resolve(process.env.FIGMA_HEADLESS_INSTANCES_DIR);
   const base = process.env.LOCALAPPDATA || process.env.TMPDIR || tmpdir();
-  return join(base, 'figma-headless/cdp-pool', 'instances');
+  return join(base, 'figma-headless', 'instances');
 }
 
 export function instanceRecordPath(instanceId = 'default', rootDir = null) {
@@ -86,16 +87,17 @@ export function findDefaultChromiumExe() {
   if (envExe && existsSync(envExe)) return envExe;
   if (process.platform === 'win32') {
     const local = process.env.LOCALAPPDATA || '';
-    const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
-    const pf = process.env.ProgramFiles || 'C:\\Program Files';
+    const sysDriveRoot = process.env.SystemDrive ? `${process.env.SystemDrive}${sep}` : '';
+    const pf86 = process.env['ProgramFiles(x86)'] || (sysDriveRoot ? join(sysDriveRoot, 'Program Files (x86)') : '');
+    const pf = process.env.ProgramFiles || (sysDriveRoot ? join(sysDriveRoot, 'Program Files') : '');
     const candidates = [
-      join(pf86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-      join(pf, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-      join(pf, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-      join(pf86, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-      join(local, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-      join(local, 'Chromium', 'Application', 'chrome.exe'),
-    ];
+      pf86 && join(pf86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+      pf && join(pf, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+      pf && join(pf, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      pf86 && join(pf86, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      local && join(local, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      local && join(local, 'Chromium', 'Application', 'chrome.exe'),
+    ].filter(Boolean);
     return candidates.find(existsSync) ?? null;
   }
   if (process.platform === 'darwin') {

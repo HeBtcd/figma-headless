@@ -1,20 +1,9 @@
 import { isPlainObject } from '../core/canonical.mjs';
-import { LIVE_OPS, STATIC_OPS, parseRequestObject } from '../core/protocol.mjs';
-import {
-  CDP_CONTROL_OPS,
-  DOC_MUTATE_OPS,
-  DOC_SESSION_OPS,
-  LIVE_READ_OPS,
-  STATIC_ALL_OPS,
-  sliceCliOpSchema,
-} from './spec.mjs';
+import { DOC_MUTATE_OPS, DOC_SESSION_OPS, LIVE_READ_OPS } from './spec.mjs';
 
-const STATIC_OP_SET = new Set(STATIC_OPS);
-const STATIC_ALL_SET = new Set(STATIC_ALL_OPS);
 const LIVE_READ_SET = new Set(LIVE_READ_OPS);
 const DOC_SESSION_SET = new Set(DOC_SESSION_OPS);
 const DOC_MUTATE_SET = new Set(DOC_MUTATE_OPS);
-const CDP_CONTROL_SET = new Set(CDP_CONTROL_OPS);
 const DOC_KIND_SET = new Set(['design', 'file', 'board']);
 const ENGINE_SET = new Set(['figma-desktop', 'chromium']);
 
@@ -47,142 +36,6 @@ export function extractFileKey(raw) {
   return null;
 }
 
-function normalizeSource(raw, label) {
-  if (raw === undefined) return { ok: true, value: null };
-  if (typeof raw === 'string') {
-    if (!raw.length) return fail('INVALID_FIELD', `${label} string shortcut must be non-empty`);
-    return { ok: true, value: { kind: 'path', path: raw } };
-  }
-  if (!isPlainObject(raw)) {
-    return fail('INVALID_FIELD', `${label} must be a path string or source object { path | base64 | text | value }`);
-  }
-  const present = ['path', 'base64', 'text', 'value'].filter((k) =>
-    Object.prototype.hasOwnProperty.call(raw, k),
-  );
-  if (present.length !== 1) {
-    return fail(
-      'INVALID_FIELD',
-      `${label} must specify exactly one of: path, base64, text, value`,
-    );
-  }
-  const kind = present[0];
-  return { ok: true, value: { kind, [kind]: raw[kind] } };
-}
-
-function assignSingleInput(target, src, { allowText = false, allowValue = false } = {}) {
-  if (!src) return;
-  if (src.kind === 'path') target.path = src.path;
-  else if (src.kind === 'base64') target.base64 = src.base64;
-  else if (src.kind === 'text' && allowText) target.text = src.text;
-  else if (src.kind === 'value' && allowValue) target.value = src.value;
-  else target[src.kind] = src[src.kind];
-}
-
-function parseStaticTool(rawArgs) {
-  if (!isPlainObject(rawArgs) || !isNonEmptyString(rawArgs.op) || !STATIC_ALL_SET.has(rawArgs.op)) {
-    return fail(
-      'INVALID_OP',
-      `inspect_static "op" must be one of: ${STATIC_ALL_OPS.join(', ')}`,
-    );
-  }
-  const extraKeys = Object.keys(rawArgs).filter((k) => !['op', 'source', 'sourceB', 'opts'].includes(k));
-  if (extraKeys.length > 0) {
-    return fail('UNEXPECTED_PROPERTY', `Unexpected top-level properties: ${extraKeys.join(', ')}`);
-  }
-
-  const srcA = normalizeSource(rawArgs.source, 'source');
-  if (!srcA.ok) return srcA;
-  const srcB = normalizeSource(rawArgs.sourceB, 'sourceB');
-  if (!srcB.ok) return srcB;
-  const opts = rawArgs.opts === undefined ? {} : rawArgs.opts;
-  if (!isPlainObject(opts)) {
-    return fail('INVALID_FIELD', 'Field "opts" must be a plain object');
-  }
-
-  const op = rawArgs.op;
-  if (op === 'actions.build_table') {
-    if (!srcA.value || srcA.value.kind !== 'path') {
-      return fail('MISSING_FIELD', 'actions.build_table requires source as a path to probe-actions JSON');
-    }
-    const outPath = opts.outPath;
-    if (outPath !== undefined && !isNonEmptyString(outPath)) {
-      return fail('INVALID_FIELD', 'opts.outPath must be a non-empty string');
-    }
-    return {
-      ok: true,
-      value: Object.freeze({
-        tool: 'inspect_static',
-        op,
-        inPath: srcA.value.path,
-        ...(outPath !== undefined ? { outPath } : {}),
-      }),
-    };
-  }
-
-  const cliReq = { op, ...opts };
-  if (op === 'wasm.diff' || op === 'png.diff' || op === 'asar.diff') {
-    if (srcA.value) {
-      if (srcA.value.kind === 'path') cliReq.pathA = srcA.value.path;
-      else if (srcA.value.kind === 'base64') cliReq.base64A = srcA.value.base64;
-      else return fail('INVALID_FIELD', `Op "${op}" expects source kind "path" or "base64"`);
-    }
-    if (srcB.value) {
-      if (srcB.value.kind === 'path') cliReq.pathB = srcB.value.path;
-      else if (srcB.value.kind === 'base64') cliReq.base64B = srcB.value.base64;
-      else return fail('INVALID_FIELD', `Op "${op}" expects sourceB kind "path" or "base64"`);
-    }
-  } else if (op === 'kiwi.decode') {
-    if (srcA.value) {
-      if (srcA.value.kind === 'path') cliReq.schemaPath = srcA.value.path;
-      else if (srcA.value.kind === 'base64') cliReq.schemaBase64 = srcA.value.base64;
-      else return fail('INVALID_FIELD', 'Op "kiwi.decode" expects source (schema) as "path" or "base64"');
-    }
-    if (srcB.value) {
-      if (srcB.value.kind === 'path') cliReq.dataPath = srcB.value.path;
-      else if (srcB.value.kind === 'base64') cliReq.dataBase64 = srcB.value.base64;
-      else return fail('INVALID_FIELD', 'Op "kiwi.decode" expects sourceB (data) as "path" or "base64"');
-    }
-  } else if (op === 'diff') {
-    if (srcA.value && srcB.value) {
-      if (srcA.value.kind === 'path' && srcB.value.kind === 'path') {
-        cliReq.pathA = srcA.value.path;
-        cliReq.pathB = srcB.value.path;
-      } else if (srcA.value.kind === 'value' && srcB.value.kind === 'value') {
-        cliReq.a = srcA.value.value;
-        cliReq.b = srcB.value.value;
-      } else if (srcA.value.kind === 'text' && srcB.value.kind === 'text') {
-        cliReq.a = srcA.value.text;
-        cliReq.b = srcB.value.text;
-      } else {
-        return fail('INVALID_FIELD', 'Op "diff" requires source and sourceB both as path or both as value');
-      }
-    }
-  } else if (op === 'js.chunks' || op === 'js.module' || op === 'js.calls') {
-    assignSingleInput(cliReq, srcA.value, { allowText: true });
-  } else if (op === 'hash') {
-    assignSingleInput(cliReq, srcA.value, { allowValue: true });
-  } else {
-    assignSingleInput(cliReq, srcA.value);
-  }
-
-  const parsed = parseRequestObject(cliReq);
-  if (!parsed.ok) {
-    return fail(parsed.error.code, parsed.error.message, {
-      field: parsed.error.field,
-      opSchema: sliceCliOpSchema(op),
-    });
-  }
-
-  return {
-    ok: true,
-    value: Object.freeze({
-      tool: 'inspect_static',
-      op,
-      cliRequest: parsed.value,
-    }),
-  };
-}
-
 function parseInspectLive(rawArgs) {
   if (!isPlainObject(rawArgs) || !isNonEmptyString(rawArgs.op) || !LIVE_READ_SET.has(rawArgs.op)) {
     return fail('INVALID_OP', `inspect_live "op" must be one of: ${LIVE_READ_OPS.join(', ')}`);
@@ -205,26 +58,9 @@ function parseInspectLive(rawArgs) {
     if (!isNonEmptyString(rawArgs.target)) {
       return fail('INVALID_FIELD', 'Field "target" must be a non-empty string');
     }
-    if (op !== 'cdp.fetchLog' && op !== 'cdp.wsLog' && op !== 'list_instances' && op !== 'list_sessions') {
+    if (op !== 'list_instances' && op !== 'list_sessions') {
       targetDoc = extractFileKey(rawArgs.target);
     }
-  }
-
-  if (op === 'cdp.fetchLog' || op === 'cdp.wsLog') {
-    const cliReq = { op, sessionId: rawArgs.target || query.sessionId };
-    const parsed = parseRequestObject(cliReq);
-    if (!parsed.ok) {
-      return fail(parsed.error.code, parsed.error.message, { opSchema: sliceCliOpSchema(op) });
-    }
-    return {
-      ok: true,
-      value: Object.freeze({
-        tool: 'inspect_live',
-        op,
-        instanceId: rawArgs.instanceId ?? null,
-        cliRequest: parsed.value,
-      }),
-    };
   }
 
   if (op === 'count_by_type' && !isNonEmptyString(query.type)) {
@@ -516,12 +352,45 @@ function parseWpCall(rawArgs) {
   };
 }
 
-function parseCdpControl(rawArgs) {
-  if (!isPlainObject(rawArgs) || !isNonEmptyString(rawArgs.op) || !CDP_CONTROL_SET.has(rawArgs.op)) {
-    return fail('INVALID_OP', `cdp_control "op" must be one of: ${CDP_CONTROL_OPS.join(', ')}`);
+function parseCdpSend(rawArgs) {
+  if (!isPlainObject(rawArgs) || !isNonEmptyString(rawArgs.method)) {
+    return fail('MISSING_FIELD', 'cdp_send requires non-empty string "method"');
+  }
+  const allowed = new Set([
+    'instanceId',
+    'sessionId',
+    'method',
+    'params',
+    'outFile',
+    'base64Field',
+    'timeoutMs',
+    'fenceEpoch',
+    'idempotencyKey',
+  ]);
+  const extra = Object.keys(rawArgs).filter((k) => !allowed.has(k));
+  if (extra.length > 0) {
+    return fail('UNEXPECTED_PROPERTY', `Unexpected properties: ${extra.join(', ')}`);
   }
   if (rawArgs.instanceId !== undefined && !isNonEmptyString(rawArgs.instanceId)) {
     return fail('INVALID_FIELD', 'Field "instanceId" must be a non-empty string');
+  }
+  if (rawArgs.sessionId !== undefined && !isNonEmptyString(rawArgs.sessionId)) {
+    return fail('INVALID_FIELD', 'Field "sessionId" must be a non-empty string');
+  }
+  if (rawArgs.params !== undefined && !isPlainObject(rawArgs.params)) {
+    return fail('INVALID_FIELD', 'Field "params" must be a plain object');
+  }
+  if (rawArgs.outFile !== undefined && !isNonEmptyString(rawArgs.outFile)) {
+    return fail('INVALID_FIELD', 'Field "outFile" must be a non-empty string');
+  }
+  if (rawArgs.base64Field !== undefined && !isNonEmptyString(rawArgs.base64Field)) {
+    return fail('INVALID_FIELD', 'Field "base64Field" must be a non-empty string');
+  }
+  if (rawArgs.base64Field !== undefined && rawArgs.outFile === undefined) {
+    return fail('CONFLICTING_FIELDS', 'Field "base64Field" requires "outFile"');
+  }
+  if (rawArgs.timeoutMs !== undefined && !isPosInt(rawArgs.timeoutMs)) {
+    return fail('INVALID_FIELD', 'Field "timeoutMs" must be a positive integer');
   }
   if (rawArgs.idempotencyKey !== undefined && !isNonEmptyString(rawArgs.idempotencyKey)) {
     return fail('INVALID_FIELD', 'Field "idempotencyKey" must be a non-empty string');
@@ -530,32 +399,25 @@ function parseCdpControl(rawArgs) {
     return fail('INVALID_FIELD', 'Field "fenceEpoch" must be a non-negative integer');
   }
 
-  const { instanceId = null, idempotencyKey = null, fenceEpoch = null, ...cliRaw } = rawArgs;
-  const parsed = parseRequestObject(cliRaw);
-  if (!parsed.ok) {
-    return fail(parsed.error.code, parsed.error.message, {
-      field: parsed.error.field,
-      opSchema: sliceCliOpSchema(rawArgs.op),
-    });
-  }
-
   return {
     ok: true,
     value: Object.freeze({
-      tool: 'cdp_control',
-      op: rawArgs.op,
-      instanceId,
-      idempotencyKey,
-      fenceEpoch,
-      cliRequest: parsed.value,
+      tool: 'cdp_send',
+      instanceId: rawArgs.instanceId ?? null,
+      sessionId: rawArgs.sessionId ?? null,
+      method: rawArgs.method,
+      params: rawArgs.params ?? {},
+      outFile: rawArgs.outFile ?? null,
+      base64Field: rawArgs.base64Field ?? null,
+      timeoutMs: rawArgs.timeoutMs ?? 10000,
+      fenceEpoch: rawArgs.fenceEpoch ?? null,
+      idempotencyKey: rawArgs.idempotencyKey ?? null,
     }),
   };
 }
 
 export function parseToolCall(toolName, rawArgs = {}) {
   switch (toolName) {
-    case 'inspect_static':
-      return parseStaticTool(rawArgs);
     case 'inspect_live':
       return parseInspectLive(rawArgs);
     case 'doc_session':
@@ -564,11 +426,9 @@ export function parseToolCall(toolName, rawArgs = {}) {
       return parseDocMutate(rawArgs);
     case 'wp_call':
       return parseWpCall(rawArgs);
-    case 'cdp_control':
-      return parseCdpControl(rawArgs);
+    case 'cdp_send':
+      return parseCdpSend(rawArgs);
     default:
       return fail('UNKNOWN_TOOL', `Unknown MCP tool: ${String(toolName)}`);
   }
 }
-
-export { STATIC_OP_SET, LIVE_OPS };

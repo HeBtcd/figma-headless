@@ -1,5 +1,7 @@
-import { closeSync, mkdirSync, openSync, readdirSync, statSync, unlinkSync, utimesSync } from 'node:fs';
+import { closeSync, mkdirSync, openSync, statSync, unlinkSync, utimesSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { sanitizeInstanceId } from '../src/cdp-pool/registry.mjs';
+import { findDefaultFigmaExe } from './cdp-pipe.mjs';
 
 const DIR = join(process.env.LOCALAPPDATA || process.env.TMPDIR || '.', 'figma-headless');
 const LOCK = join(DIR, 'figma.lock');
@@ -9,11 +11,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 export const lockPath = LOCK;
 
 export function sanitizeLockKey(instanceId = 'default') {
-  const safe = String(instanceId || 'default')
-    .trim()
-    .replace(/[^a-zA-Z0-9._-]+/g, '-')
-    .replace(/^-+|-+$/g, '');
-  return safe || 'default';
+  return sanitizeInstanceId(instanceId);
 }
 
 export function lockPathFor(instanceId = 'default', lockDir = null) {
@@ -68,9 +66,7 @@ export async function withFigmaLock(
 }
 
 export function figmaExe() {
-  const dir = join(process.env.LOCALAPPDATA || '', 'Figma');
-  const app = readdirSync(dir)
-    .filter((d) => d.startsWith('app-'))
-    .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))[0];
-  return join(dir, app, 'Figma.exe');
+  const exe = findDefaultFigmaExe();
+  if (!exe) throw new Error('Figma executable not found');
+  return exe;
 }

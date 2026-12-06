@@ -1,4 +1,3 @@
-import { join } from "node:path";
 import { openFigma, findDefaultFigmaExe, FIGMA_API_BOOTSTRAP, FIGMA_API_READY } from "./cdp-pipe.mjs";
 import { evalFacts, evalOrThrow, listPagesOrThrow, retargetOrThrow } from "./activation.mjs";
 
@@ -208,6 +207,26 @@ export const ACTION_SETUP_EVAL = `(async () => {
 function encodeNum(value, name) {
   if (!Number.isFinite(value)) throw new TypeError(`${name} must be finite, got ${value}`);
   return JSON.stringify(value);
+}
+
+export const ACTION_API_READY = `Boolean(window.__actCli2 && typeof window.__actCli2.fire === 'function')`;
+
+export function selectPageExpression(pageName) {
+  return `(async () => {
+    const f = window.__figmaPluginApi;
+    if (!f) throw new Error('plugin API not ready');
+    await f.loadAllPagesAsync();
+    const page = f.root.children.find((p) => p.name === ${JSON.stringify(pageName)});
+    if (!page) {
+      return { found: false, requested: ${JSON.stringify(pageName)}, available: f.root.children.map((p) => p.name) };
+    }
+    await f.setCurrentPageAsync(page);
+    return { found: true, page: { id: page.id, name: page.name } };
+  })()`;
+}
+
+export function fireActionExpression({ action, args = null, settleMs = 700 }) {
+  return `(async () => await window.__actCli2.fire(${JSON.stringify(action)}, ${JSON.stringify(args)}, ${encodeNum(settleMs, "fire settleMs")}))()`;
 }
 
 export async function setupActions(pipe) {

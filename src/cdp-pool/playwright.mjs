@@ -49,5 +49,3 @@ export async function connectSignedElectron({
     throw err;
   }
 }
-
-export const connectPlaywright = connectSignedElectron;

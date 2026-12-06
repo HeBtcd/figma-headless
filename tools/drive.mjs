@@ -1,12 +1,18 @@
-
-import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
-import { openFigma, FIGMA_API_BOOTSTRAP, FIGMA_API_READY } from "./cdp-pipe.mjs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { parseArgs as nodeParseArgs } from "node:util";
+import {
+  openFigma,
+  fileKeyFromUrl,
+  findDefaultFigmaExe,
+  toFigmaDeepLink,
+  FIGMA_API_BOOTSTRAP,
+  FIGMA_API_READY,
+} from "./cdp-pipe.mjs";
 import { documentTabs, findDocumentTab } from "./document-tab.mjs";
-import { parseArgs } from "./lib.mjs";
 import { evalOrThrow, retargetOrThrow } from "./activation.mjs";
 
-const { options } = parseArgs(process.argv.slice(2));
+const { values: options } = nodeParseArgs({ args: process.argv.slice(2), strict: false });
 
 const url = options.url ? String(options.url) : null;
 const jobFile = options.job ? resolve(String(options.job)) : null;
@@ -14,7 +20,6 @@ const out = options.out ? resolve(String(options.out)) : null;
 const timeoutSec = options.timeout ? Number(options.timeout) : 600;
 const graceSec = options.grace !== undefined ? Number(options.grace) : 12;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const localAppData = process.env.LOCALAPPDATA || "";
 
 if (!url || !out) {
   process.stderr.write(
@@ -27,36 +32,17 @@ if (jobFile && !existsSync(jobFile)) {
   process.exit(3);
 }
 
-function newestVersioned(dir, prefix) {
-  if (!existsSync(dir)) return null;
-  const entries = readdirSync(dir, { withFileTypes: true })
-    .filter((e) => e.isDirectory() && e.name.startsWith(prefix))
-    .map((e) => e.name)
-    .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
-  return entries.length ? join(dir, entries[0]) : null;
-}
-
-const exe = options.exe
-  ? resolve(String(options.exe))
-  : (() => {
-      const appDir = newestVersioned(join(localAppData, "Figma"), "app-");
-      const candidate = appDir && join(appDir, "Figma.exe");
-      return candidate && existsSync(candidate) ? candidate : null;
-    })();
-
+const exe = options.exe ? resolve(String(options.exe)) : findDefaultFigmaExe();
 if (!exe) {
-  process.stderr.write("drive: Figma.exe not found under %LOCALAPPDATA%\\Figma\\app-* — pass --exe\n");
+  process.stderr.write("drive: Figma.exe not found; pass --exe\n");
   process.exit(3);
 }
 
-const deepLink = (() => {
-  const m = /^https:\/\/(?:www\.)?figma\.com\/(.+)$/.exec(url);
-  return m ? `figma://${m[1]}` : url;
-})();
+const deepLink = toFigmaDeepLink(url);
 
 const SMOKE_JOB = `
   await figma.loadAllPagesAsync();
-  const pages = figma.root.children.map(p => ({ id: p.id, name: p.children.length }));
+  const pages = figma.root.children.map(p => ({ id: p.id, name: p.name, children: p.children.length }));
   return { file: figma.root.name, pages };
 `;
 
@@ -70,7 +56,7 @@ try {
     forcePipe: Boolean(options.ephemeral),
   });
 
-  const wantKey = options.url ? (String(options.url).match(/\/(?:design|file)\/([a-zA-Z0-9]+)/) || [])[1] : null;
+  const wantKey = fileKeyFromUrl(url);
   let verdict = null;
   let ready = false;
   for (let i = 0; i < 45 && !ready; i++) {
@@ -92,7 +78,7 @@ try {
   }
   process.stderr.write(`drive: attached to ${pipe.targetUrl()} (${pipe.mode?.() || "pipe"}, api ${verdict})\n`);
 
-    const payloadPrefix = options.payload
+  const payloadPrefix = options.payload
     ? `window.__rtPayload = ${readFileSync(resolve(String(options.payload)), "utf8")};\n`
     : "";
   const source = jobFile

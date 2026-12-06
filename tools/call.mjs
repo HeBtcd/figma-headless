@@ -1,18 +1,17 @@
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { openPipe, FIGMA_API_BOOTSTRAP } from "./cdp-pipe.mjs";
+import { parseArgs as nodeParseArgs } from "node:util";
+import { openPipe, findDefaultFigmaExe, toFigmaDeepLink, FIGMA_API_BOOTSTRAP } from "./cdp-pipe.mjs";
 import { CALL_API_SETUP, CALL_API_READY, findExpression, callExpression, callsExpression, handlesExpression, preloadExpression } from "./call-api.mjs";
-import { parseArgs } from "./lib.mjs";
 import { evalOrThrow, listPagesOrThrow, retargetOrThrow } from "./activation.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const ROOT = resolve(HERE, "..");
 const note = (msg) => process.stderr.write(`call: ${msg}\n`);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const { options } = parseArgs(process.argv.slice(2));
+const { values: options } = nodeParseArgs({ args: process.argv.slice(2), strict: false });
 
 const usage = () => {
   process.stderr.write(
@@ -92,24 +91,16 @@ if (!existsSync(lockModule)) {
   );
   process.exit(3);
 }
-const { withFigmaLock, figmaExe } = await import(pathToFileURL(lockModule).href);
+const { withFigmaLock } = await import(pathToFileURL(lockModule).href);
 
-let exe = options.exe ? resolve(String(options.exe)) : null;
+const exe = options.exe ? resolve(String(options.exe)) : findDefaultFigmaExe();
 if (!exe) {
-  try {
-    exe = figmaExe();
-  } catch (e) {
-    process.stderr.write(`call: Figma.exe not found (${e.message}); pass --exe\n`);
-    process.exit(3);
-  }
+  process.stderr.write("call: Figma.exe not found; pass --exe\n");
+  process.exit(3);
 }
 
 const url = options.url ? String(options.url) : null;
-const deepLink = (() => {
-  if (!url) return null;
-  const m = /^https:\/\/(?:www\.)?figma\.com\/(.+)$/.exec(url);
-  return m ? `figma://${m[1]}` : url;
-})();
+const deepLink = toFigmaDeepLink(url);
 
 let result;
 let lockTicks = 0;

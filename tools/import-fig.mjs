@@ -1,14 +1,86 @@
-import { existsSync, readdirSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { existsSync } from "node:fs";
+import { basename, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { openPipe } from "./cdp-pipe.mjs";
+import { parseArgs as nodeParseArgs } from "node:util";
+import { openPipe, fileKeyFromUrl, findDefaultFigmaExe } from "./cdp-pipe.mjs";
 import { awaitDocumentTab, fileKeyOf } from "./document-tab.mjs";
-import { activateFileBrowser } from "./browser.mjs";
-import { evalFacts, assertActivation, cdpOrThrow } from "./activation.mjs";
-import { parseArgs } from "./lib.mjs";
+import { activateSurface, evalFacts, assertActivation, cdpOrThrow } from "./activation.mjs";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const BROWSER = /figma\.com\/files\//;
+
+function browserScore(url) {
+  if (!url || !url.includes("figma.com/files/")) return 99;
+  if (url.includes("/files/feed")) return 5;
+  if (url.includes("/files/team/")) return 0;
+  if (url.includes("/files/drafts")) return 0;
+  return 2;
+}
+
+const BROWSER_PROBE_EXTRA = `(()=>({
+  ready: document.readyState,
+  store: !!window.store,
+  body: document.body ? document.body.className : null
+}))()`;
+
+export async function activateFileBrowser(pipe, { timeoutMs = 15000, ttlMs = 30000 } = {}) {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new TypeError("activateFileBrowser: timeoutMs must be finite and positive");
+  let pagesFact;
+  try {
+    pagesFact = await pipe.listPages();
+  } catch (e) {
+    return { error: { kind: "transport", evidence: { step: "listPages", message: String((e && e.message) || e) } } };
+  }
+  if (!pagesFact || pagesFact.ok !== true || !Array.isArray(pagesFact.pages)) {
+    return { error: { kind: "transport", evidence: { step: "listPages", fact: pagesFact ?? null } } };
+  }
+  const pages = pagesFact.pages;
+  const shell = pages.find((p) => p.type === "page" && p.url.includes("/shell.html"));
+  const target = pages
+    .filter((p) => p.type === "page" && p.url.includes("figma.com/files/"))
+    .sort((a, b) => browserScore(a.url) - browserScore(b.url))[0] || null;
+  if (!target) {
+    return { error: { kind: "no-target", evidence: { pages: pages.map((p) => ({ targetId: p.targetId, type: p.type, url: p.url })) } } };
+  }
+  const shellClick = { attempted: false, facts: null };
+  if (shell) {
+    shellClick.attempted = true;
+    try {
+      await pipe.retarget(shell.targetId);
+      shellClick.facts = await evalFacts(pipe, `(()=>{ const b=document.getElementById('__FILE_BROWSER_TAB__'); if (!b) return 'no-tab-button'; b.click(); return 'clicked' })()`, 8000);
+      await sleep(500);
+    } catch (e) {
+      shellClick.facts = { error: { kind: "transport", evidence: { message: String((e && e.message) || e) } } };
+    }
+  }
+  let pagesNow;
+  try {
+    pagesNow = await pipe.listPages();
+  } catch (e) {
+    return { error: { kind: "transport", evidence: { step: "listPagesAfterShell", message: String((e && e.message) || e), shellClick } } };
+  }
+  const targetNow = (pagesNow?.pages || [])
+    .filter((p) => p.type === "page" && p.url.includes("figma.com/files/"))
+    .sort((a, b) => browserScore(a.url) - browserScore(b.url))[0] || null;
+  if (!targetNow) return { error: { kind: "target-disappeared", evidence: { shellClick } } };
+  const minted = await activateSurface(pipe, targetNow.targetId, { surface: "browser", ttlMs });
+  if (minted.error) return { error: { kind: minted.error.kind, evidence: { ...minted.error.evidence, shellClick } } };
+  const token = minted;
+  await pipe.cdp("Page.enable", {}, 8000).catch((e) => e);
+  const deadline = Date.now() + timeoutMs;
+  const probes = [];
+  for (;;) {
+    const facts = await evalFacts(pipe, BROWSER_PROBE_EXTRA, 8000);
+    probes.push(facts);
+    if (!facts.error && facts.result.value && facts.result.value.store) {
+      return { token, target: targetNow, storeProbe: facts.result.value, storeProbeFacts: facts, activation: token.evidence, shellClick };
+    }
+    if (Date.now() >= deadline) {
+      return { error: { kind: "store-not-visible", evidence: { targetId: targetNow.targetId, timeoutMs, probes, activation: token.evidence } } };
+    }
+    await sleep(500);
+  }
+}
 
 const stem = (figPath) => basename(figPath).replace(/\.fig$/i, "");
 
@@ -236,16 +308,12 @@ export async function importFig(pipe, figPath, { into = null, timeoutMs = 180000
 
 const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  const { options } = parseArgs(process.argv.slice(2));
+  const { values: options } = nodeParseArgs({ args: process.argv.slice(2), strict: false });
   if (!options.fig) {
     process.stderr.write("usage: node tools/import-fig.mjs --fig <path.fig> [--into <figma.com/files/… url>] [--exe <Figma.exe>] [--timeout 180]\n");
     process.exit(2);
   }
-  const root = join(process.env.LOCALAPPDATA || "", "Figma");
-  const exe = options.exe ? resolve(String(options.exe))
-    : (existsSync(root) ? readdirSync(root).filter((d) => d.startsWith("app-"))
-      .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
-      .map((d) => join(root, d, "Figma.exe")).find(existsSync) : null) ?? null;
+  const exe = options.exe ? resolve(String(options.exe)) : findDefaultFigmaExe();
   if (!exe) { process.stderr.write("import-fig: Figma.exe not found — pass --exe\n"); process.exit(3); }
   let pipe;
   try {

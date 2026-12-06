@@ -1,9 +1,9 @@
 import { spawn, spawnSync } from 'node:child_process';
 import http from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
-import { createDecoderState, decodeFrames, encodeFrame } from './transport/frame.mjs';
+import { createDecoderState, decodeFrames, encodeFrame } from './frame.mjs';
 
-function killProcessTree(pid) {
+export function killProcessTree(pid) {
   if (!pid || pid <= 0) return;
   if (process.platform === 'win32') {
     spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' });
@@ -20,6 +20,8 @@ export async function openPipeWsBridge({
   env,
   windowsHide = false,
   killGraceMs = 3000,
+  healthInfo = null,
+  onShutdown = null,
 } = {}) {
   if (!exe || typeof exe !== 'string') {
     throw new TypeError('openPipeWsBridge requires a non-empty executable path in opts.exe');
@@ -48,8 +50,10 @@ export async function openPipeWsBridge({
   let closed = false;
   let exited = false;
   let internalSeq = 1_000_000_000;
+  let bridgeSeq = 0;
   let decoder = createDecoderState();
   const pendingInternal = new Map();
+  const pendingClients = new Map();
   const clients = new Set();
   const stderrTail = [];
 
@@ -64,6 +68,7 @@ export async function openPipeWsBridge({
         pendingInternal.delete(id);
         entry.resolve({ ok: false, error: { message: `process exited (${code ?? signal})` } });
       }
+      pendingClients.clear();
       for (const ws of clients) {
         try { ws.close(); } catch {}
       }
@@ -96,6 +101,14 @@ export async function openPipeWsBridge({
         }
         continue;
       }
+      if (msg.id !== undefined && pendingClients.has(msg.id)) {
+        const waiter = pendingClients.get(msg.id);
+        pendingClients.delete(msg.id);
+        if (waiter.ws.readyState === WebSocket.OPEN) {
+          waiter.ws.send(JSON.stringify({ ...msg, id: waiter.clientId }));
+        }
+        continue;
+      }
       for (const ws of clients) {
         if (ws.readyState === WebSocket.OPEN) {
           ws.send(frame.raw);
@@ -104,11 +117,12 @@ export async function openPipeWsBridge({
     }
   });
 
-  function sendRaw(method, params = {}, timeoutMs = 5000) {
+  function sendRaw(method, params = {}, timeoutMs = 5000, sessionId = null) {
     if (closed || exited) {
       return Promise.resolve({ ok: false, error: { message: 'bridge closed' } });
     }
     const id = ++internalSeq;
+    const framePayload = sessionId ? { id, method, params, sessionId } : { id, method, params };
     return new Promise((resolveRpc) => {
       const timer = setTimeout(() => {
         pendingInternal.delete(id);
@@ -116,7 +130,7 @@ export async function openPipeWsBridge({
       }, timeoutMs);
       pendingInternal.set(id, { resolve: resolveRpc, timer });
       try {
-        pipeIn.write(encodeFrame({ id, method, params }));
+        pipeIn.write(encodeFrame(framePayload));
       } catch (err) {
         clearTimeout(timer);
         pendingInternal.delete(id);
@@ -131,21 +145,61 @@ export async function openPipeWsBridge({
     clients.add(ws);
     ws.on('message', (data) => {
       if (closed || exited) return;
-      const buf = Buffer.isBuffer(data) ? data : Buffer.from(String(data), 'utf8');
-      const framed = Buffer.allocUnsafe(buf.length + 1);
-      buf.copy(framed, 0);
-      framed[buf.length] = 0;
+      const text = Buffer.isBuffer(data) ? data.toString('utf8') : String(data);
+      let parsed;
       try {
-        pipeIn.write(framed);
+        parsed = JSON.parse(text);
+      } catch {
+        return;
+      }
+      if (parsed && typeof parsed === 'object' && parsed.id !== undefined) {
+        const bridgeId = ++bridgeSeq;
+        pendingClients.set(bridgeId, { ws, clientId: parsed.id });
+        try {
+          pipeIn.write(encodeFrame({ ...parsed, id: bridgeId }));
+        } catch {
+          pendingClients.delete(bridgeId);
+        }
+        return;
+      }
+      try {
+        pipeIn.write(encodeFrame(parsed));
       } catch {}
     });
     ws.on('close', () => {
       clients.delete(ws);
+      for (const [bId, entry] of pendingClients) {
+        if (entry.ws === ws) pendingClients.delete(bId);
+      }
     });
   });
 
   const server = http.createServer(async (req, res) => {
     const pathname = (req.url || '/').split('?')[0].replace(/\/+$/, '') || '/';
+    if (pathname === '/health') {
+      const extraInfo = typeof healthInfo === 'function' ? await healthInfo().catch(() => ({})) : (healthInfo || {});
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true,
+        connected: !closed && !exited,
+        pid: proc.pid,
+        browserPid: proc.pid,
+        port,
+        httpEndpoint: `http://127.0.0.1:${port}`,
+        wsEndpoint: `ws://127.0.0.1:${port}/devtools/browser`,
+        ...extraInfo,
+      }));
+      return;
+    }
+    if (pathname === '/shutdown' && req.method === 'POST') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      queueMicrotask(() => {
+        if (typeof onShutdown === 'function') onShutdown();
+        else close();
+      });
+      return;
+    }
     if (pathname === '/json/version') {
       const ver = await sendRaw('Browser.getVersion', {}, 5000);
       const info = ver.ok ? ver.result : {};
@@ -226,6 +280,7 @@ export async function openPipeWsBridge({
     port,
     httpEndpoint: `http://127.0.0.1:${port}`,
     wsEndpoint: `ws://127.0.0.1:${port}/devtools/browser`,
+    exitPromise,
     stderrTail: () => stderrTail.join(''),
     sendRaw,
     close,
