@@ -1,0 +1,31 @@
+{
+  "name": "figma-headless",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Headless Figma Desktop & Chromium CDP automation driver, CLI, and MCP server.",
+  "engines": {
+    "node": ">=22.11.0"
+  },
+  "bin": {
+    "figma-cli": "./bin/figma-cli",
+    "figma-mcp": "./bin/figma-mcp"
+  },
+  "exports": {
+    ".": "./tools/verbs.mjs",
+    "./mcp": "./src/mcp/server.mjs",
+    "./runtime-paths": "./tools/runtime-paths.mjs",
+    "./tools/*": "./tools/*",
+    "./cdp-pool": "./src/cdp-pool/index.mjs",
+    "./cdp-pool/cdp": "./src/cdp-pool/cdp-pipe.mjs",
+    "./cdp-pool/transport": "./src/cdp-pool/transport/index.mjs",
+    "./cdp-pool/daemon": "./src/cdp-pool/daemon.mjs"
+  },
+  "dependencies": {
+    "figma-format": "git+https://github.com/HeBtcd/figma-format.git#v0.1.0",
+    "pngjs": "7.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs test/cdp-pool/*.test.mjs"
+  }
+}

@@ -1,0 +1,10 @@
+#!/usr/bin/env node
+import { runMcpStdio } from '../src/mcp/server.mjs';
+
+const onSignal = () => {
+  process.exit(0);
+};
+process.once('SIGINT', onSignal);
+process.once('SIGTERM', onSignal);
+
+await runMcpStdio({ redirectConsole: true });
