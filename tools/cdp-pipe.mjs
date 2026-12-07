@@ -169,7 +169,46 @@ export function listInstances(opts = {}) {
 }
 
 export const FIGMA_API_BOOTSTRAP = `(function() {
-  if (window.__figmaPluginApi && typeof window.__figmaPluginApi.getNodeByIdAsync === 'function' && typeof window.__figmaPluginApi.loadFontAsync === 'function') return 'already available';
+  const attachSceneGraph = (api) => {
+    if (!api || api.__sceneGraph) return api;
+    let sg = null;
+    try {
+      const r = window.__webpackRequire__;
+      if (r && r.m) {
+        for (const id in r.m) {
+          let s;
+          try { s = r.m[id].toString(); } catch { continue; }
+          if (!s.includes('getActiveTSSceneGraph')) continue;
+          let mod;
+          try { mod = r(id); } catch { continue; }
+          if (mod && typeof mod.getActiveTSSceneGraph === 'function') {
+            try {
+              const cand = mod.getActiveTSSceneGraph();
+              if (cand && typeof cand.get === 'function') { sg = cand; break; }
+            } catch {}
+          }
+        }
+      }
+    } catch (e) {}
+    if (!sg) return api;
+    if (Object.isExtensible(api)) {
+      api.__sceneGraph = sg;
+      return api;
+    }
+    return new Proxy(api, {
+      get(target, prop) {
+        if (prop === '__sceneGraph') return sg;
+        return Reflect.get(target, prop, target);
+      },
+      has(target, prop) {
+        return prop === '__sceneGraph' || Reflect.has(target, prop);
+      },
+    });
+  };
+  if (window.__figmaPluginApi && typeof window.__figmaPluginApi.getNodeByIdAsync === 'function' && typeof window.__figmaPluginApi.loadFontAsync === 'function') {
+    window.__figmaPluginApi = attachSceneGraph(window.__figmaPluginApi);
+    return 'already available';
+  }
 
   if (!window.__webpackRequire__) {
     var _chunk = window.webpackChunk_figma_web_bundler || window.rspackChunk_figma_web_bundler;
@@ -250,7 +289,7 @@ export const FIGMA_API_BOOTSTRAP = `(function() {
       const result = c.v(args);
       const api = (result && result.vm && result.vm.scope) ? result.vm.scope.figma : result;
       if (api && typeof api.getNodeByIdAsync === 'function' && typeof api.loadFontAsync === 'function') {
-        window.__figmaPluginApi = api;
+        window.__figmaPluginApi = attachSceneGraph(api);
         window.__figmaApiDiag = diag.join(' | ');
         return 'bootstrapped via ' + c.id + ' (' + cands.length + ' candidates, perms:' + (validatedPermissions ? 'yes' : 'no') + ')';
       }

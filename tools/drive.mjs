@@ -21,7 +21,25 @@ const SMOKE_JOB = `
 `;
 
 async function main() {
-  const { values: options } = nodeParseArgs({ args: process.argv.slice(2), strict: false });
+  const { values: options } = nodeParseArgs({
+    args: process.argv.slice(2),
+    strict: false,
+    options: {
+      url: { type: "string" },
+      job: { type: "string" },
+      out: { type: "string" },
+      exe: { type: "string" },
+      payload: { type: "string" },
+      timeout: { type: "string" },
+      grace: { type: "string" },
+      port: { type: "string" },
+      instance: { type: "string" },
+      engine: { type: "string" },
+      attach: { type: "boolean" },
+      takeover: { type: "boolean" },
+      ephemeral: { type: "boolean" },
+    },
+  });
 
   const url = options.url ? String(options.url) : null;
   const jobFile = options.job ? resolve(String(options.job)) : null;
@@ -40,17 +58,21 @@ async function main() {
     process.exit(3);
   }
 
-  const exe = options.exe ? resolve(String(options.exe)) : findDefaultFigmaExe();
-  if (!exe) {
+  const engine = options.engine ? String(options.engine) : "figma-desktop";
+  const instanceId = options.instance ? String(options.instance) : (engine === "chromium" ? "chromium" : "default");
+  const exe = options.exe ? resolve(String(options.exe)) : (engine === "figma-desktop" ? findDefaultFigmaExe() : undefined);
+  if (engine === "figma-desktop" && !exe) {
     process.stderr.write("drive: Figma.exe not found; pass --exe\n");
     process.exit(3);
   }
 
-  const deepLink = toFigmaDeepLink(url);
+  const deepLink = engine === "chromium" ? url : toFigmaDeepLink(url);
 
   try {
     const pipe = await openFigma({
-      exe,
+      engine,
+      instanceId,
+      ...(exe ? { exe } : {}),
       url: deepLink,
       ...(options.port ? { port: Number(options.port) } : {}),
       attachOnly: Boolean(options.attach),
@@ -65,7 +87,11 @@ async function main() {
       try {
         const doc = wantKey ? await findDocumentTab(pipe, wantKey) : (await documentTabs(pipe))[0];
         if (!doc) throw new Error(wantKey ? `no editor target for ${wantKey} yet` : "no editor target yet");
-        if (pipe.targetUrl() !== doc.url) await retargetOrThrow(pipe, doc.targetId).catch(() => {});
+        if (pipe.targetUrl() !== doc.url) {
+          await pipe.cdp("Target.activateTarget", { targetId: doc.targetId }, 5000).catch(() => {});
+          await retargetOrThrow(pipe, doc.targetId).catch(() => {});
+          await pipe.cdp("Page.bringToFront", {}, 5000).catch(() => {});
+        }
         verdict = await evalOrThrow(pipe, FIGMA_API_BOOTSTRAP, 20000);
         ready = await evalOrThrow(pipe, FIGMA_API_READY, 10000);
       } catch (e) {
