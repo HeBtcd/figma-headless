@@ -6,10 +6,10 @@ import {
   ensureInstance,
   findDefaultChromiumExe,
   findDefaultFigmaExe,
+  httpsFormOfFigmaUrl,
   listInstances,
   probeInstance,
   stopInstance,
-  toFigmaDeepLink,
 } from './cdp-pipe.mjs';
 
 export function parseDaemonArgs(argv = process.argv.slice(2)) {
@@ -75,7 +75,8 @@ export async function runDaemonCli(argv = process.argv.slice(2)) {
     if (opt.url) {
       const pipe = await connectInstance({ instanceId, rootDir, port: existing.port });
       try {
-        await pipe.openTab(engine === 'chromium' ? opt.url : toFigmaDeepLink(opt.url)).catch(() => {});
+        const opened = await pipe.openTab(engine === 'chromium' ? opt.url : httpsFormOfFigmaUrl(opt.url));
+        if (!opened?.ok) throw new Error(`openTab failed on reused instance: ${JSON.stringify(opened)}`);
       } finally {
         await pipe.close().catch(() => {});
       }

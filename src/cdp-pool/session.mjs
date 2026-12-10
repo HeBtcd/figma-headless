@@ -456,7 +456,7 @@ async function buildPlaywrightPipeApi({
       if (tid && targetSessions.has(tid)) {
         activeTargetId = tid;
         if (tabOpts.activate === true) {
-          await browserSession.send('Target.activateTarget', { targetId: tid }).catch(() => {});
+          await browserSession.send('Target.activateTarget', { targetId: tid });
         }
         const rec = targetSessions.get(tid);
         const url = rec.page?.url?.() || rec.url;
@@ -490,7 +490,7 @@ async function buildPlaywrightPipeApi({
         });
         activeTargetId = tid;
         if (tabOpts.activate === true) {
-          await browserSession.send('Target.activateTarget', { targetId: tid }).catch(() => {});
+          await browserSession.send('Target.activateTarget', { targetId: tid });
         }
         return { ok: true, targetId: tid, sessionId, url, targetKey: keyFromUrl(url) };
       }

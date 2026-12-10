@@ -174,7 +174,7 @@ export async function stopInstance(instanceIdOrOpts = 'default') {
   return stopPoolInstance(figmaSurfaceOpts(opts));
 }
 
-function httpsFormOfFigmaUrl(url) {
+export function httpsFormOfFigmaUrl(url) {
   const m = /^figma:\/\/(.+)$/.exec(String(url || ''));
   return m ? `https://www.figma.com/${m[1]}` : url;
 }
