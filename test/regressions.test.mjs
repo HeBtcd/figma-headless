@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
@@ -379,32 +379,6 @@ test('P0-6: advertised options fail-closed/wire cleanly (cookiesPath, profileSou
     if (prevInstDir === undefined) delete process.env.FIGMA_HEADLESS_INSTANCES_DIR;
     else process.env.FIGMA_HEADLESS_INSTANCES_DIR = prevInstDir;
     await cleanDir(scratch);
-  }
-});
-
-test('system color scheme emulation follows OS for pooled browser targets', async () => {
-  const exe = findDefaultChromiumExe();
-  assert.ok(exe, 'Chrome or Edge executable required');
-
-  let expected = null;
-  if (process.platform === 'win32') {
-    const res = spawnSync('reg', ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize', '/v', 'AppsUseLightTheme'], { encoding: 'utf8' });
-    const m = res.status === 0 ? /AppsUseLightTheme\s+REG_DWORD\s+(0x[01])/i.exec(res.stdout) : null;
-    if (m) expected = m[1].toLowerCase() === '0x0';
-  } else if (process.platform === 'darwin') {
-    const res = spawnSync('defaults', ['read', '-g', 'AppleInterfaceStyle'], { encoding: 'utf8' });
-    expected = res.status === 0 && /dark/i.test(res.stdout);
-  }
-  if (expected === null) return;
-
-  const pipe = await openPipe({ exe, engine: 'chromium' });
-  try {
-    const dark = await evalOrThrow(pipe, `matchMedia('(prefers-color-scheme: dark)').matches`, 8000);
-    const light = await evalOrThrow(pipe, `matchMedia('(prefers-color-scheme: light)').matches`, 8000);
-    assert.equal(dark, expected);
-    assert.equal(light, !expected);
-  } finally {
-    await pipe.close().catch(() => {});
   }
 });
 

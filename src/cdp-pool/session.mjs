@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
@@ -25,27 +25,6 @@ function defaultKeyFromOpts(opts) {
   return opts?.targetKey ?? opts?.fileKey ?? opts?.key ?? null;
 }
 
-function systemPrefersDark() {
-  if (process.platform === 'win32') {
-    const res = spawnSync('reg', ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize', '/v', 'AppsUseLightTheme'], { encoding: 'utf8' });
-    if (res.status !== 0) return null;
-    const m = /AppsUseLightTheme\s+REG_DWORD\s+(0x[01])/i.exec(res.stdout);
-    return m ? m[1].toLowerCase() === '0x0' : null;
-  }
-  if (process.platform === 'darwin') {
-    const res = spawnSync('defaults', ['read', '-g', 'AppleInterfaceStyle'], { encoding: 'utf8' });
-    return res.status === 0 && /dark/i.test(res.stdout);
-  }
-  return null;
-}
-
-async function emulateSystemColorScheme(cdpSession) {
-  const dark = systemPrefersDark();
-  if (dark === null) return;
-  await cdpSession.send('Emulation.setEmulatedMedia', {
-    features: [{ name: 'prefers-color-scheme', value: dark ? 'dark' : 'light' }],
-  }).catch(() => {});
-}
 
 function withTimeout(promise, timeoutMs, label) {
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return promise;
@@ -327,7 +306,6 @@ async function buildPlaywrightPipeApi({
         continue;
       }
       const cdpSession = await page.context().newCDPSession(page);
-      await emulateSystemColorScheme(cdpSession);
       const infoRes = await cdpSession.send('Target.getTargetInfo').catch(() => null);
       const targetId = infoRes?.targetInfo?.targetId;
       if (!targetId) continue;
@@ -478,7 +456,6 @@ async function buildPlaywrightPipeApi({
           send: (method, params = {}, timeoutMs = 10000) => ws.sendOrThrow(method, params, sessionId, timeoutMs),
           detach: () => ws.send('Target.detachFromTarget', { sessionId }, null, 2000).catch(() => {}),
         };
-        await emulateSystemColorScheme(rawSession);
         targetSessions.set(tid, {
           targetId: tid,
           sessionId,
