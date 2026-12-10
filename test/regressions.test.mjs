@@ -698,3 +698,17 @@ test('P1 regressions: inspect_live readOnly, export_png renders 1..N, readResour
   assert.equal(driveRes.result.isError, false, JSON.stringify(driveRes.result));
   assert.match(evalExprs.at(-1), /^\(async function\(figma\)\{/);
 });
+
+test('evidence readOsColorScheme parses win32 reg output both ways', async () => {
+  const { readOsColorScheme } = await import('../tools/evidence.mjs');
+  const regOut = (hex) => `\nHKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\n    AppsUseLightTheme    REG_DWORD    ${hex}\n`;
+  const execDark = () => regOut('0x0');
+  const execLight = () => regOut('0x1');
+  assert.equal(readOsColorScheme('win32', execDark).scheme, 'dark');
+  assert.equal(readOsColorScheme('win32', execLight).scheme, 'light');
+  const failing = () => { throw new Error('reg missing'); };
+  const res = readOsColorScheme('win32', failing);
+  assert.equal(res.scheme, null);
+  assert.match(res.error, /reg missing/);
+  assert.equal(readOsColorScheme('linux', execDark).scheme, null);
+});
