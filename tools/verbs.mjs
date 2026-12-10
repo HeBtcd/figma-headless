@@ -8,7 +8,7 @@ export function findFigmaExe() {
   return findDefaultFigmaExe();
 }
 
-export async function openDoc({ exe = findFigmaExe(), key, kind = "design", settleMs = 1000, tabWaitMs = 60000, pollMs = 2000, persistent = false, forcePipe = false }) {
+export async function openDoc({ exe = findFigmaExe(), key, kind = "design", settleMs = 1000, tabWaitMs = 60000, pollMs = 2000, persistent = true, forcePipe = false }) {
   if (typeof key !== "string" || !key) throw new TypeError("openDoc: key must be a non-empty string");
   finitePositive(tabWaitMs, "openDoc tabWaitMs");
   finitePositive(settleMs, "openDoc settleMs");
@@ -92,7 +92,6 @@ export async function openDoc({ exe = findFigmaExe(), key, kind = "design", sett
     return { error: { kind: "retarget-failed", evidence: { targetId: tab.targetId, fact: retargeted ?? null } } };
   }
   const pageEnable = await pipe.cdp("Page.enable", {}, 8000).catch((e) => ({ ok: false, reason: "throw", error: String((e && e.message) || e) }));
-  await pipe.cdp("Page.bringToFront", {}, 5000).catch(() => {});
   return { pipe, tab, pageEnable };
 }
 

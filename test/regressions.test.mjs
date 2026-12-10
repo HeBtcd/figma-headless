@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
@@ -206,6 +206,9 @@ test('P0-6: advertised options fail-closed/wire cleanly (cookiesPath, profileSou
     await assert.rejects(() => openPipe({ exe, engine: 'figma-desktop', headless: true }), /headless/i);
     await assert.rejects(() => openPipe({ exe, engine: 'chromium', profileSource: join(scratch, 'missing-prof') }), /profileSource/i);
     await assert.rejects(() => openPipe({ exe, engine: 'chromium', cookiesPath: join(scratch, 'missing.json') }), /cookiesPath/i);
+    await assert.rejects(() => openPipe({ exe, engine: 'figma-desktop', userDataDir: join(scratch, 'ignored-prof') }), /userDataDir/);
+    await assert.rejects(() => openSession({ exe, engine: 'chromium', forcePipe: true, attachOnly: true }), /contradictory/);
+    await assert.rejects(() => openSession({ exe, engine: 'chromium', attachOnly: true, takeOver: true }), /contradictory/);
 
     const srcProf = join(scratch, 'src-prof');
     mkdirSync(srcProf, { recursive: true });
@@ -313,6 +316,9 @@ test('P0-6: advertised options fail-closed/wire cleanly (cookiesPath, profileSou
       mcpChild.stdin.end();
       await new Promise((r) => mcpChild.once('close', r));
       await new Promise((r) => setTimeout(r, 300));
+      assert.equal(isPidAlive(spawnedBrowserPid), true);
+      assert.equal(listInstances().length, 1);
+      await stopInstance('bin-cleanup');
       assert.equal(isPidAlive(spawnedBrowserPid), false);
       assert.equal(listInstances().length, 0);
     } finally {
@@ -362,12 +368,85 @@ test('P0-6: advertised options fail-closed/wire cleanly (cookiesPath, profileSou
       params: { name: 'doc_session', arguments: { op: 'release' } },
     });
     assert.equal(relRes.result.isError, false);
-    assert.equal(stoppedByRelease, true);
+    assert.equal(relRes.result.structuredContent.mode, 'detached');
+    assert.equal(stoppedByRelease, false);
   } finally {
     if (cookiePipe) await cookiePipe.close().catch(() => {});
     if (ephem) await ephem.close().catch(() => {});
     await stopInstance('takeover-inst').catch(() => {});
     await stopInstance('bin-cleanup').catch(() => {});
+    await new Promise((r) => server.close(r));
+    if (prevInstDir === undefined) delete process.env.FIGMA_HEADLESS_INSTANCES_DIR;
+    else process.env.FIGMA_HEADLESS_INSTANCES_DIR = prevInstDir;
+    await cleanDir(scratch);
+  }
+});
+
+test('system color scheme emulation follows OS for pooled browser targets', async () => {
+  const exe = findDefaultChromiumExe();
+  assert.ok(exe, 'Chrome or Edge executable required');
+
+  let expected = null;
+  if (process.platform === 'win32') {
+    const res = spawnSync('reg', ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize', '/v', 'AppsUseLightTheme'], { encoding: 'utf8' });
+    const m = res.status === 0 ? /AppsUseLightTheme\s+REG_DWORD\s+(0x[01])/i.exec(res.stdout) : null;
+    if (m) expected = m[1].toLowerCase() === '0x0';
+  } else if (process.platform === 'darwin') {
+    const res = spawnSync('defaults', ['read', '-g', 'AppleInterfaceStyle'], { encoding: 'utf8' });
+    expected = res.status === 0 && /dark/i.test(res.stdout);
+  }
+  if (expected === null) return;
+
+  const pipe = await openPipe({ exe, engine: 'chromium' });
+  try {
+    const dark = await evalOrThrow(pipe, `matchMedia('(prefers-color-scheme: dark)').matches`, 8000);
+    const light = await evalOrThrow(pipe, `matchMedia('(prefers-color-scheme: light)').matches`, 8000);
+    assert.equal(dark, expected);
+    assert.equal(light, !expected);
+  } finally {
+    await pipe.close().catch(() => {});
+  }
+});
+
+test('openFigma reuse of a live daemon opens the requested document in a new tab exactly once', async () => {
+  const exe = findDefaultChromiumExe();
+  assert.ok(exe, 'Chrome or Edge executable required');
+  const { openFigma } = await import('../tools/cdp-pipe.mjs');
+
+  const scratch = mkdtempSync(join(tmpdir(), 'fh-reuse-'));
+  const prevInstDir = process.env.FIGMA_HEADLESS_INSTANCES_DIR;
+  process.env.FIGMA_HEADLESS_INSTANCES_DIR = join(scratch, 'instances');
+
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end('<!doctype html><html><body>doc</body></html>');
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+
+  const tabUrls = async (pipe) => {
+    const fact = await pipe.listPages();
+    return (fact?.pages || []).map((p) => p.url);
+  };
+
+  try {
+    const first = await openFigma({ exe, engine: 'chromium', url: `${base}/doc-a` });
+    assert.equal(first.reused?.(), false);
+    await first.close();
+
+    const second = await openFigma({ exe, engine: 'chromium', url: `${base}/doc-b` });
+    assert.equal(second.reused?.(), true);
+    const urlsB = await tabUrls(second);
+    assert.ok(urlsB.some((u) => u.includes('/doc-a')), `doc-a tab missing: ${urlsB}`);
+    assert.ok(urlsB.some((u) => u.includes('/doc-b')), `doc-b tab was not opened on reuse: ${urlsB}`);
+    await second.close();
+
+    const third = await openFigma({ exe, engine: 'chromium', url: `${base}/doc-b` });
+    const urlsC = await tabUrls(third);
+    assert.equal(urlsC.filter((u) => u.includes('/doc-b')).length, 1, `doc-b duplicated: ${urlsC}`);
+    await third.close();
+  } finally {
+    await stopInstance('chromium').catch(() => {});
     await new Promise((r) => server.close(r));
     if (prevInstDir === undefined) delete process.env.FIGMA_HEADLESS_INSTANCES_DIR;
     else process.env.FIGMA_HEADLESS_INSTANCES_DIR = prevInstDir;

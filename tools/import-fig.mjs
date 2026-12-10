@@ -3,7 +3,7 @@ import { basename, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { parseArgs as nodeParseArgs } from "node:util";
-import { openPipe, fileKeyFromUrl, findDefaultFigmaExe } from "./cdp-pipe.mjs";
+import { openFigma, fileKeyFromUrl, findDefaultFigmaExe } from "./cdp-pipe.mjs";
 import { awaitDocumentTab, fileKeyOf } from "./document-tab.mjs";
 import { activateSurface, evalFacts, assertActivation, cdpOrThrow } from "./activation.mjs";
 
@@ -317,7 +317,7 @@ if (isMain) {
   if (!exe) { process.stderr.write("import-fig: Figma.exe not found — pass --exe\n"); process.exit(3); }
   let pipe;
   try {
-    pipe = await openPipe({ exe });
+    pipe = await openFigma({ exe });
     const r = await importFig(pipe, String(options.fig), {
       into: options.into ? String(options.into) : null,
       timeoutMs: Number(options.timeout || 180) * 1000,

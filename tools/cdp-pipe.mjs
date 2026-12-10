@@ -59,6 +59,17 @@ export function fileKeyFromUrl(url) {
   return m ? m[1] : null;
 }
 
+function runningFigmaPids() {
+  if (process.platform === 'win32') {
+    const res = spawnSync('tasklist', ['/FI', 'IMAGENAME eq Figma.exe', '/FO', 'CSV', '/NH'], { encoding: 'utf8' });
+    if (res.status !== 0) return [];
+    return [...res.stdout.matchAll(/"Figma\.exe","(\d+)"/gi)].map((m) => Number(m[1]));
+  }
+  const res = spawnSync('pgrep', ['-x', 'Figma'], { encoding: 'utf8' });
+  if (res.status !== 0) return [];
+  return res.stdout.split(/\s+/).filter(Boolean).map(Number);
+}
+
 function killUnmanagedFigma() {
   try {
     if (process.platform === 'win32') {
@@ -67,6 +78,17 @@ function killUnmanagedFigma() {
       spawnSync('pkill', ['-x', 'Figma'], { stdio: 'ignore' });
     }
   } catch {}
+}
+
+function guardUnmanagedFigma(takeOver) {
+  if (takeOver) {
+    killUnmanagedFigma();
+    return;
+  }
+  const pids = runningFigmaPids();
+  if (pids.length > 0) {
+    throw new Error(`Figma is already running outside this automation instance (pid ${pids.join(', ')}); close it first or pass takeOver`);
+  }
 }
 
 function figmaKeyFromOpts(opts) {
@@ -112,7 +134,7 @@ function figmaSurfaceOpts(opts = {}) {
     transformLaunchUrl: opts.transformLaunchUrl || (engine === 'chromium' ? (u) => u : toFigmaDeepLink),
     keyFromUrl: opts.keyFromUrl || fileKeyFromUrl,
     keyFromOpts: opts.keyFromOpts || figmaKeyFromOpts,
-    onBeforeLaunch: opts.onBeforeLaunch || (engine === 'figma-desktop' ? () => killUnmanagedFigma() : null),
+    onBeforeLaunch: opts.onBeforeLaunch || (engine === 'figma-desktop' ? () => guardUnmanagedFigma(Boolean(opts.takeOver)) : null),
   };
 }
 
@@ -144,10 +166,27 @@ export async function stopDaemon(opts = {}) {
   return stopPoolDaemon(figmaSurfaceOpts(opts));
 }
 
+function httpsFormOfFigmaUrl(url) {
+  const m = /^figma:\/\/(.+)$/.exec(String(url || ''));
+  return m ? `https://www.figma.com/${m[1]}` : url;
+}
+
 export async function openFigma(opts = {}) {
   const engine = opts.engine || 'figma-desktop';
   const instanceId = opts.instanceId || (engine === 'chromium' ? 'chromium' : 'default');
-  return adaptPipe(await openPoolSession(figmaSurfaceOpts({ ...opts, engine, instanceId })));
+  const pipe = adaptPipe(await openPoolSession(figmaSurfaceOpts({ ...opts, engine, instanceId })));
+  if (opts.url && pipe.mode?.() === 'daemon' && pipe.reused?.() === true) {
+    const wantKey = fileKeyFromUrl(opts.url);
+    const wantUrl = httpsFormOfFigmaUrl(opts.url);
+    const pagesFact = await pipe.listPages().catch(() => null);
+    if (!pagesFact || pagesFact.ok !== true || !Array.isArray(pagesFact.pages)) return pipe;
+    const alreadyOpen = pagesFact.pages.some((p) => (wantKey && typeof p.url === 'string' && p.url.includes(wantKey)) || p.url === wantUrl);
+    if (!alreadyOpen && typeof pipe.openTab === 'function') {
+      const opened = await pipe.openTab(wantUrl);
+      if (!opened?.ok) throw new Error(`openFigma: reused instance is missing requested document and openTab failed: ${JSON.stringify(opened)}`);
+    }
+  }
+  return pipe;
 }
 
 export async function ensureInstance(opts = {}) {

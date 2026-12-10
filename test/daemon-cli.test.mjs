@@ -21,12 +21,13 @@ test('parseDaemonArgs parses takeover, instance, engine, and lifecycle flags', (
   assert.equal(parsed.headless, true);
 });
 
-test('launch-figma-ai.vbs exists and targets tools\\daemon.mjs --takeover', () => {
+test('launch-figma-ai.vbs exists and reuses tools\\daemon.mjs without takeover', () => {
   const vbsPath = join(import.meta.dirname, '..', 'launch-figma-ai.vbs');
   assert.equal(existsSync(vbsPath), true);
   const src = readFileSync(vbsPath, 'utf8');
   assert.match(src, /tools\\daemon\.mjs/);
-  assert.match(src, /--takeover/);
+  const cmdLine = src.split(/\r?\n/).find((line) => line.startsWith('cmd =')) ?? '';
+  assert.doesNotMatch(cmdLine, /--takeover/);
 });
 
 test('runDaemonCli manages multiple isolated chromium instances and stops them cleanly', async (t) => {

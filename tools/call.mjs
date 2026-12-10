@@ -3,7 +3,7 @@ import { dirname, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs as nodeParseArgs } from "node:util";
-import { openPipe, findDefaultFigmaExe, toFigmaDeepLink, FIGMA_API_BOOTSTRAP } from "./cdp-pipe.mjs";
+import { openFigma, findDefaultFigmaExe, toFigmaDeepLink, FIGMA_API_BOOTSTRAP } from "./cdp-pipe.mjs";
 import { CALL_API_SETUP, CALL_API_READY, findExpression, callExpression, callsExpression, handlesExpression, preloadExpression } from "./call-api.mjs";
 import { evalOrThrow, listPagesOrThrow, retargetOrThrow } from "./activation.mjs";
 
@@ -121,7 +121,7 @@ async function main() {
         clearInterval(lockHeartbeat);
         let pipe = null;
         try {
-          pipe = await openPipe({ exe, url: deepLink });
+          pipe = await openFigma({ exe, url: deepLink });
           if (typeof options.target === "string") {
             const pages = await listPagesOrThrow(pipe);
             const hit = pages.find((p) => (p.url || "").includes(options.target));

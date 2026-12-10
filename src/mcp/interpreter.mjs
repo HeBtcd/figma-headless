@@ -163,7 +163,6 @@ export function createMcpRuntime(ports = {}) {
         instanceId: id,
         engine,
         pipe: null,
-        spawned: false,
         fenceEpoch: 0,
         lastAcceptedFence: -1,
         lastLockEpoch: -1,
@@ -617,11 +616,10 @@ export function createMcpRuntime(ports = {}) {
           if (ctx.pipe && typeof ctx.pipe.close === 'function') {
             await ctx.pipe.close().catch(() => {});
           }
-          const stopped = cmd.op === 'stop_instance' || ctx.spawned
+          const stopped = cmd.op === 'stop_instance'
             ? await stopPoolInstance({ instanceId: ctx.instanceId, ...(cmd.port ? { port: cmd.port } : {}) })
             : { mode: 'detached', instanceId: ctx.instanceId };
           clearPipeSession(ctx, `explicit_${cmd.op}`);
-          ctx.spawned = false;
           return projectToolResult({ ...stopped, stage: 'Detached', fenceEpoch: ctx.fenceEpoch }, { op: cmd.op, store: artifacts, inlineLimitChars });
         }
 
@@ -649,7 +647,6 @@ export function createMcpRuntime(ports = {}) {
             }
             ctx.engine = effEngine;
             ctx.pipe = pipe;
-            ctx.spawned = true;
             invalidateHandle(ctx, 'spawn_instance');
 
             const fKey = pipe.fileKey?.() ?? cmd.fileKey ?? null;
@@ -675,7 +672,7 @@ export function createMcpRuntime(ports = {}) {
             const pipe = await ensureLivePipeConnected(ctx);
             const openUrl = cmd.url || `https://www.figma.com/${cmd.kind}/${cmd.fileKey}`;
             const opened = typeof pipe.openTab === 'function'
-              ? await pipe.openTab(openUrl, { activate: true })
+              ? await pipe.openTab(openUrl)
               : await (async () => {
                   const cr = await pipe.browser('Target.createTarget', { url: openUrl }, 12000);
                   if (!cr?.ok) return cr;
@@ -724,7 +721,6 @@ export function createMcpRuntime(ports = {}) {
             }
             ctx.engine = effEngine;
             ctx.pipe = pipe;
-            ctx.spawned = !cmd.forcePipe && pipe.mode?.() === 'daemon' && pipe.reused?.() !== true;
             invalidateHandle(ctx, `session_${cmd.op}`);
 
             let attachedTabId = null;
@@ -772,7 +768,6 @@ export function createMcpRuntime(ports = {}) {
           if (cmd.op === 'attach') {
             const effEngine = cmd.engine || ctx.engine || 'figma-desktop';
             const exe = cmd.exe ?? (effEngine === 'figma-desktop' ? findFigmaExe() : null);
-            const hadPipe = Boolean(ctx.pipe);
             const attachOnly = !exe && effEngine === 'figma-desktop';
             const pipe = ctx.pipe ?? await openDesktop({
               instanceId: ctx.instanceId,
@@ -789,22 +784,19 @@ export function createMcpRuntime(ports = {}) {
             }
             ctx.engine = effEngine;
             ctx.pipe = pipe;
-            if (!hadPipe && !attachOnly && !cmd.forcePipe && pipe.mode?.() === 'daemon' && pipe.reused?.() !== true) {
-              ctx.spawned = true;
-            }
 
             let targetId = null;
             if (cmd.fileKey) {
               const found = await findDocumentTab(pipe, cmd.fileKey);
               if (!found) throw makeError('TAB_NOT_FOUND', `No open Figma tab matching fileKey "${cmd.fileKey}"`);
               targetId = found.targetId;
-              if (typeof pipe.attachTab === 'function') await pipe.attachTab(targetId, { activate: true });
+              if (typeof pipe.attachTab === 'function') await pipe.attachTab(targetId);
               else await retargetOrThrow(pipe, targetId);
             } else {
               const tabs = await documentTabs(pipe);
               if (tabs[0]) {
                 targetId = tabs[0].targetId;
-                if (typeof pipe.attachTab === 'function') await pipe.attachTab(targetId, { activate: true });
+                if (typeof pipe.attachTab === 'function') await pipe.attachTab(targetId);
                 else await retargetOrThrow(pipe, targetId);
               }
             }
@@ -1097,7 +1089,6 @@ export function createMcpRuntime(ports = {}) {
     dispose: async () => {
       for (const ctx of instances.values()) {
         if (ctx.pipe && typeof ctx.pipe.close === 'function') await ctx.pipe.close().catch(() => {});
-        if (ctx.spawned) await stopPoolInstance({ instanceId: ctx.instanceId }).catch(() => {});
         clearPipeSession(ctx, 'disposed');
       }
     },

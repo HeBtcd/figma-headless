@@ -10,6 +10,7 @@ import { findDefaultChromiumExe } from '../tools/cdp-pipe.mjs';
 import { createMcpRuntime } from '../src/mcp/interpreter.mjs';
 import { parseToolCall } from '../src/mcp/parse.mjs';
 import { createMcpHandler } from '../src/mcp/server.mjs';
+import { stopInstance } from '../src/cdp-pool/index.mjs';
 import { DOC_MUTATE_OPS, DOC_SESSION_OPS, LIVE_READ_OPS, MCP_TOOLS } from '../src/mcp/spec.mjs';
 import { lockPathFor, withFigmaLock } from '../tools/figma-lock.mjs';
 
@@ -703,6 +704,8 @@ test('Multi-instance Chromium Web pool: spawn_instance, open_tab, list_instances
     assert.equal(evalTwo.result.isError, false);
     assert.equal(evalTwo.result.structuredContent.result.value, 'mcp-two');
   } finally {
+    await stopInstance('mcp-web-1').catch(() => {});
+    await stopInstance('mcp-web-2').catch(() => {});
     await runtime.dispose().catch(() => {});
     await new Promise((r) => server.close(r));
     if (prevInstDir === undefined) delete process.env.FIGMA_HEADLESS_INSTANCES_DIR;

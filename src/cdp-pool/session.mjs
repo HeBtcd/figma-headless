@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
@@ -23,6 +23,28 @@ const DAEMON_ENTRY = join(HERE, 'daemon.mjs');
 
 function defaultKeyFromOpts(opts) {
   return opts?.targetKey ?? opts?.fileKey ?? opts?.key ?? null;
+}
+
+function systemPrefersDark() {
+  if (process.platform === 'win32') {
+    const res = spawnSync('reg', ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize', '/v', 'AppsUseLightTheme'], { encoding: 'utf8' });
+    if (res.status !== 0) return null;
+    const m = /AppsUseLightTheme\s+REG_DWORD\s+(0x[01])/i.exec(res.stdout);
+    return m ? m[1].toLowerCase() === '0x0' : null;
+  }
+  if (process.platform === 'darwin') {
+    const res = spawnSync('defaults', ['read', '-g', 'AppleInterfaceStyle'], { encoding: 'utf8' });
+    return res.status === 0 && /dark/i.test(res.stdout);
+  }
+  return null;
+}
+
+async function emulateSystemColorScheme(cdpSession) {
+  const dark = systemPrefersDark();
+  if (dark === null) return;
+  await cdpSession.send('Emulation.setEmulatedMedia', {
+    features: [{ name: 'prefers-color-scheme', value: dark ? 'dark' : 'light' }],
+  }).catch(() => {});
 }
 
 function withTimeout(promise, timeoutMs, label) {
@@ -182,6 +204,9 @@ function prepareLaunchConfig(opts, { engine, instanceId, defaultUserDataDir }) {
   if (engine === 'figma-desktop' && (opts.headless === true || opts.headless === 'new')) {
     throw new Error('headless mode is not supported for engine "figma-desktop"');
   }
+  if (opts.userDataDir !== undefined && opts.userDataDir !== null && engine !== 'chromium') {
+    throw new Error('userDataDir is only supported for engine "chromium"');
+  }
   if (opts.profileSource !== undefined && opts.profileSource !== null) {
     if (engine !== 'chromium') {
       throw new Error('profileSource is only supported for engine "chromium"');
@@ -302,6 +327,7 @@ async function buildPlaywrightPipeApi({
         continue;
       }
       const cdpSession = await page.context().newCDPSession(page);
+      await emulateSystemColorScheme(cdpSession);
       const infoRes = await cdpSession.send('Target.getTargetInfo').catch(() => null);
       const targetId = infoRes?.targetInfo?.targetId;
       if (!targetId) continue;
@@ -428,8 +454,8 @@ async function buildPlaywrightPipeApi({
         tid = targetSessions.keys().next().value ?? null;
       }
       if (tid && targetSessions.has(tid)) {
-        if (tabOpts.activate !== false) {
-          activeTargetId = tid;
+        activeTargetId = tid;
+        if (tabOpts.activate === true) {
           await browserSession.send('Target.activateTarget', { targetId: tid }).catch(() => {});
         }
         const rec = targetSessions.get(tid);
@@ -452,6 +478,7 @@ async function buildPlaywrightPipeApi({
           send: (method, params = {}, timeoutMs = 10000) => ws.sendOrThrow(method, params, sessionId, timeoutMs),
           detach: () => ws.send('Target.detachFromTarget', { sessionId }, null, 2000).catch(() => {}),
         };
+        await emulateSystemColorScheme(rawSession);
         targetSessions.set(tid, {
           targetId: tid,
           sessionId,
@@ -461,8 +488,8 @@ async function buildPlaywrightPipeApi({
           url,
           targetKey: keyFromUrl(url),
         });
-        if (tabOpts.activate !== false) {
-          activeTargetId = tid;
+        activeTargetId = tid;
+        if (tabOpts.activate === true) {
           await browserSession.send('Target.activateTarget', { targetId: tid }).catch(() => {});
         }
         return { ok: true, targetId: tid, sessionId, url, targetKey: keyFromUrl(url) };
@@ -470,7 +497,7 @@ async function buildPlaywrightPipeApi({
       return { ok: false, error: { message: 'no target to attach' } };
     },
     async retarget(targetId = null, tabOpts = {}) {
-      return this.attachTab(targetId, { ...tabOpts, activate: true });
+      return this.attachTab(targetId, tabOpts);
     },
     async openTab(url, tabOpts = {}) {
       const ctx = browser.contexts()[0] || await browser.newContext();
@@ -487,7 +514,7 @@ async function buildPlaywrightPipeApi({
         }
       }
       if (!entry) return { ok: false, error: { message: 'failed to track newly opened Playwright page' } };
-      if (tabOpts.activate !== false) activeTargetId = entry.targetId;
+      activeTargetId = entry.targetId;
       const finalUrl = page.url();
       return {
         ok: true,
@@ -850,11 +877,24 @@ export async function stopInstance(instanceIdOrOpts = 'default', maybeOpts = {})
   }
   if (rec?.browserPid && isPidAlive(rec.browserPid)) killProcessTree(rec.browserPid);
   if (rec?.daemonPid && isPidAlive(rec.daemonPid)) killProcessTree(rec.daemonPid);
+  const killWaitEnd = Date.now() + 3000;
+  while (Date.now() < killWaitEnd) {
+    if ((!rec?.browserPid || !isPidAlive(rec.browserPid)) && (!rec?.daemonPid || !isPidAlive(rec.daemonPid))) {
+      break;
+    }
+    await sleep(100);
+  }
   removeInstanceRecord(instanceId, rootDir);
   return { ok: true, mode: 'stopped', instanceId };
 }
 
 export async function openSession(opts = {}) {
+  if (opts.forcePipe && opts.attachOnly) {
+    throw new Error('forcePipe and attachOnly are contradictory: forcePipe spawns a new ephemeral browser, attachOnly connects to an existing daemon');
+  }
+  if (opts.attachOnly && opts.takeOver) {
+    throw new Error('attachOnly and takeOver are contradictory: attachOnly connects to the existing instance, takeOver replaces it');
+  }
   if (opts.forcePipe) {
     return openPipe(opts);
   }
@@ -863,9 +903,6 @@ export async function openSession(opts = {}) {
   }
   if (opts.persistent === false) {
     return openPipe(opts);
-  }
-  if (opts.takeOver) {
-    await stopInstance(opts).catch(() => {});
   }
   const ensured = await ensureInstance(opts);
   if (!ensured.ok) {

@@ -38,5 +38,10 @@ If Not fso.FileExists(daemonJs) Then
   WScript.Quit 1
 End If
 
-cmd = Chr(34) & nodeExe & Chr(34) & " " & Chr(34) & daemonJs & Chr(34) & " --takeover"
-shell.Run cmd, 0, False
+cmd = Chr(34) & nodeExe & Chr(34) & " " & Chr(34) & daemonJs & Chr(34)
+Dim exitCode
+exitCode = shell.Run(cmd, 0, True)
+If exitCode <> 0 Then
+  MsgBox "Figma AI Co-edit could not start. If Figma is already open, close it first or start tools\daemon.mjs with --takeover.", 48, "Figma AI Co-edit"
+  WScript.Quit exitCode
+End If

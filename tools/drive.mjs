@@ -12,7 +12,7 @@ import {
   FIGMA_API_READY,
 } from "./cdp-pipe.mjs";
 import { documentTabs, findDocumentTab } from "./document-tab.mjs";
-import { evalOrThrow, retargetOrThrow } from "./activation.mjs";
+import { evalOrThrow } from "./activation.mjs";
 
 const SMOKE_JOB = `
   await figma.loadAllPagesAsync();
@@ -88,9 +88,7 @@ async function main() {
         const doc = wantKey ? await findDocumentTab(pipe, wantKey) : (await documentTabs(pipe))[0];
         if (!doc) throw new Error(wantKey ? `no editor target for ${wantKey} yet` : "no editor target yet");
         if (pipe.targetUrl() !== doc.url) {
-          await pipe.cdp("Target.activateTarget", { targetId: doc.targetId }, 5000).catch(() => {});
-          await retargetOrThrow(pipe, doc.targetId).catch(() => {});
-          await pipe.cdp("Page.bringToFront", {}, 5000).catch(() => {});
+          await pipe.retarget(doc.targetId, { activate: true }).catch(() => {});
         }
         verdict = await evalOrThrow(pipe, FIGMA_API_BOOTSTRAP, 20000);
         ready = await evalOrThrow(pipe, FIGMA_API_READY, 10000);
