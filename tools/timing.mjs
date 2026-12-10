@@ -1,0 +1,12 @@
+export const UI_SETTLE_MS = 500;
+export const POLL_GAP_MS = 2 * 1000;
+export const PROBE_FAST_MS = 8 * 1000;
+export const READY_EVAL_MS = 10 * 1000;
+export const NAVIGATE_MS = 15 * 1000;
+export const PLUGIN_EVAL_MS = 15 * 1000;
+export const PLUGIN_MUTATION_EVAL_MS = 20 * 1000;
+export const LOCK_TICK_MS = 15 * 1000;
+export const BOOTSTRAP_EVAL_MS = 20 * 1000;
+export const SETUP_EVAL_MS = 30 * 1000;
+export const DEFAULT_EVAL_MS = 60 * 1000;
+export const HEAVY_EVAL_MS = 120 * 1000;

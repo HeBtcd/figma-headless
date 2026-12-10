@@ -13,6 +13,7 @@ import {
 } from "./cdp-pipe.mjs";
 import { documentTabs, findDocumentTab } from "./document-tab.mjs";
 import { evalOrThrow } from "./activation.mjs";
+import { BOOTSTRAP_EVAL_MS, POLL_GAP_MS, READY_EVAL_MS } from "./timing.mjs";
 
 const SMOKE_JOB = `
   await figma.loadAllPagesAsync();
@@ -90,11 +91,11 @@ async function main() {
         if (pipe.targetUrl() !== doc.url) {
           await pipe.retarget(doc.targetId, { activate: true }).catch(() => {});
         }
-        verdict = await evalOrThrow(pipe, FIGMA_API_BOOTSTRAP, 20000);
-        ready = await evalOrThrow(pipe, FIGMA_API_READY, 10000);
+        verdict = await evalOrThrow(pipe, FIGMA_API_BOOTSTRAP, BOOTSTRAP_EVAL_MS);
+        ready = await evalOrThrow(pipe, FIGMA_API_READY, READY_EVAL_MS);
       } catch (e) {
         verdict = String(e && e.message || e);
-        await sleep(2000);
+        await sleep(POLL_GAP_MS);
       }
     }
     if (!ready) {

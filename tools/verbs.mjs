@@ -1,6 +1,7 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { openFigma, findDefaultFigmaExe, FIGMA_API_BOOTSTRAP, FIGMA_API_READY } from "./cdp-pipe.mjs";
 import { encodeNum, evalFacts, evalOrThrow, finitePositive, listPagesOrThrow, retargetOrThrow } from "./activation.mjs";
+import { BOOTSTRAP_EVAL_MS, NAVIGATE_MS, PLUGIN_MUTATION_EVAL_MS, PROBE_FAST_MS, READY_EVAL_MS, SETUP_EVAL_MS } from "./timing.mjs";
 
 export { evalFacts, evalOrThrow, listPagesOrThrow, retargetOrThrow, sleep };
 
@@ -58,8 +59,8 @@ export async function openDoc({ exe = findFigmaExe(), key, kind = "design", sett
       try { await pipe.close(); } catch {}
       return { error: { kind: "retarget-failed", evidence: { targetId: base.targetId, fact: retargetBase ?? null } } };
     }
-    await pipe.cdp("Page.enable", {}, 8000);
-    const nav = await pipe.cdp("Page.navigate", { url: "https://www.figma.com/design/new" }, 15000);
+    await pipe.cdp("Page.enable", {}, PROBE_FAST_MS);
+    const nav = await pipe.cdp("Page.navigate", { url: "https://www.figma.com/design/new" }, NAVIGATE_MS);
     if (!nav || nav.ok !== true) {
       try { await pipe.close(); } catch {}
       return { error: { kind: "navigate-failed", evidence: { targetId: base.targetId, fact: nav ?? null } } };
@@ -91,7 +92,7 @@ export async function openDoc({ exe = findFigmaExe(), key, kind = "design", sett
     try { await pipe.close(); } catch {}
     return { error: { kind: "retarget-failed", evidence: { targetId: tab.targetId, fact: retargeted ?? null } } };
   }
-  const pageEnable = await pipe.cdp("Page.enable", {}, 8000).catch((e) => ({ ok: false, reason: "throw", error: String((e && e.message) || e) }));
+  const pageEnable = await pipe.cdp("Page.enable", {}, PROBE_FAST_MS).catch((e) => ({ ok: false, reason: "throw", error: String((e && e.message) || e) }));
   return { pipe, tab, pageEnable };
 }
 
@@ -108,8 +109,8 @@ export async function bootApi(pipe, { tries = 40, gapMs = 2000 } = {}) {
   let attempts = 0;
   for (let i = 0; i < tries; i++) {
     attempts = i + 1;
-    bootstrap = await evalFacts(pipe, FIGMA_API_BOOTSTRAP, 20000);
-    ready = await evalFacts(pipe, FIGMA_API_READY, 10000);
+    bootstrap = await evalFacts(pipe, FIGMA_API_BOOTSTRAP, BOOTSTRAP_EVAL_MS);
+    ready = await evalFacts(pipe, FIGMA_API_READY, READY_EVAL_MS);
     if (!ready.error && ready.result.value === true) break;
     await sleep(gapMs);
   }
@@ -139,9 +140,9 @@ export async function awaitWritable(pipe, { maxSec = 240, gapMs = 2000, onTick =
     const elapsedSec = (Date.now() - t0) / 1000;
     if (elapsedSec >= maxSec) break;
     attempts += 1;
-    await evalFacts(pipe, `(()=>{ try { delete window.__figmaPluginApi; } catch {}; return 1 })()`, 8000);
-    await evalFacts(pipe, FIGMA_API_BOOTSTRAP, 20000);
-    probe = await evalFacts(pipe, WRITABLE_PROBE, 15000);
+    await evalFacts(pipe, `(()=>{ try { delete window.__figmaPluginApi; } catch {}; return 1 })()`, PROBE_FAST_MS);
+    await evalFacts(pipe, FIGMA_API_BOOTSTRAP, BOOTSTRAP_EVAL_MS);
+    probe = await evalFacts(pipe, WRITABLE_PROBE, PLUGIN_MUTATION_EVAL_MS);
     probes.push(probe);
     if (onTick) onTick(elapsedSec, probe.error ? probe.error : probe.result.value);
     if (!probe.error && probe.result.value === "ok") break;
@@ -218,12 +219,12 @@ export function fireActionExpression({ action, args = null, settleMs = 700 }) {
 }
 
 export async function setupActions(pipe) {
-  const r = await evalFacts(pipe, ACTION_SETUP_EVAL, 30000);
+  const r = await evalFacts(pipe, ACTION_SETUP_EVAL, SETUP_EVAL_MS);
   if (r.error) return { error: r.error };
   if (!r.result.value || typeof r.result.value.actions !== "number") {
     return { error: { kind: "malformed-action-setup", evidence: { facts: r } } };
   }
-  const evalIn = (body) => evalFacts(pipe, `(async()=>{ ${body} })()`, 20000);
+  const evalIn = (body) => evalFacts(pipe, `(async()=>{ ${body} })()`, BOOTSTRAP_EVAL_MS);
   return {
     count: r.result.value.actions,
     reused: r.result.value.reused,

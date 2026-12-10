@@ -6,6 +6,7 @@ import { parseArgs as nodeParseArgs } from "node:util";
 import { openFigma, findDefaultFigmaExe, toFigmaDeepLink, FIGMA_API_BOOTSTRAP } from "./cdp-pipe.mjs";
 import { CALL_API_SETUP, CALL_API_READY, findExpression, callExpression, callsExpression, handlesExpression, preloadExpression } from "./call-api.mjs";
 import { evalOrThrow, listPagesOrThrow, retargetOrThrow } from "./activation.mjs";
+import { BOOTSTRAP_EVAL_MS, DEFAULT_EVAL_MS, HEAVY_EVAL_MS, LOCK_TICK_MS, POLL_GAP_MS, PLUGIN_EVAL_MS, READY_EVAL_MS, SETUP_EVAL_MS } from "./timing.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const note = (msg) => process.stderr.write(`call: ${msg}\n`);
@@ -110,8 +111,8 @@ async function main() {
   let lockTicks = 0;
   const lockHeartbeat = setInterval(() => {
     lockTicks += 1;
-    note(`waiting for the figma lock (${lockTicks * 15}s)`);
-  }, 15000);
+    note(`waiting for the figma lock (${lockTicks * (LOCK_TICK_MS / 1000)}s)`);
+  }, LOCK_TICK_MS);
   lockHeartbeat.unref();
 
   const t0 = Date.now();
@@ -134,20 +135,20 @@ async function main() {
           for (let i = 0; i < 30; i++) {
             try {
               await retargetOrThrow(pipe).catch(() => {});
-              setup = await evalOrThrow(pipe, CALL_API_SETUP, 30000);
+              setup = await evalOrThrow(pipe, CALL_API_SETUP, SETUP_EVAL_MS);
               break;
             } catch (e) {
               if (i === 29) throw new Error(`call API setup failed after retries: ${String((e && e.message) || e)}`);
-              await sleep(2000);
+              await sleep(POLL_GAP_MS);
             }
           }
-          if (!(await evalOrThrow(pipe, CALL_API_READY, 10000))) throw new Error("call API setup did not stick");
+          if (!(await evalOrThrow(pipe, CALL_API_READY, READY_EVAL_MS))) throw new Error("call API setup did not stick");
           note(`callCli ${JSON.stringify(setup)}`);
 
           const specs = batch || (spec ? [spec] : []);
           const mParts = specs.map((s) => s && (s.m !== undefined ? s.m : s.module)).filter((m) => m !== undefined);
           if (mParts.length) {
-            const pre = await evalOrThrow(pipe, preloadExpression(mParts), 120000);
+            const pre = await evalOrThrow(pipe, preloadExpression(mParts), HEAVY_EVAL_MS);
             const loaded = Object.entries(pre);
             if (loaded.length) note(`materialized ${loaded.map(([id, c]) => id + '←' + c).join(', ')}`);
           }
@@ -155,22 +156,22 @@ async function main() {
           let verdict = null;
           for (let i = 0; i < 30; i++) {
             try {
-              verdict = await evalOrThrow(pipe, FIGMA_API_BOOTSTRAP, 20000);
+              verdict = await evalOrThrow(pipe, FIGMA_API_BOOTSTRAP, BOOTSTRAP_EVAL_MS);
               note(`bootstrap ${verdict}`);
               break;
             } catch (e) {
               verdict = String((e && e.message) || e);
-              await sleep(2000);
+              await sleep(POLL_GAP_MS);
             }
           }
 
-          if (find) return { mode: "find", find: await evalOrThrow(pipe, findExpression(find), 60000) };
-          if (wantHandles) return { mode: "handles", handles: await evalOrThrow(pipe, handlesExpression(), 15000) };
+          if (find) return { mode: "find", find: await evalOrThrow(pipe, findExpression(find), DEFAULT_EVAL_MS) };
+          if (wantHandles) return { mode: "handles", handles: await evalOrThrow(pipe, handlesExpression(), PLUGIN_EVAL_MS) };
           if (typeof options.eval === "string") {
-            return { mode: "eval", value: await evalOrThrow(pipe, options.eval, 60000) };
+            return { mode: "eval", value: await evalOrThrow(pipe, options.eval, DEFAULT_EVAL_MS) };
           }
-          if (batch) return { mode: "calls", calls: batch, results: await evalOrThrow(pipe, callsExpression(batch), 120000) };
-          const r = await evalOrThrow(pipe, callExpression(spec), 120000);
+          if (batch) return { mode: "calls", calls: batch, results: await evalOrThrow(pipe, callsExpression(batch), HEAVY_EVAL_MS) };
+          const r = await evalOrThrow(pipe, callExpression(spec), HEAVY_EVAL_MS);
           return { mode: "call", spec, result: r };
         } finally {
           if (pipe) await pipe.close();

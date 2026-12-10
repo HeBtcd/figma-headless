@@ -1,4 +1,5 @@
 import { useActivation, assertActivation, evalFacts } from "./activation.mjs";
+import { PROBE_FAST_MS } from "./timing.mjs";
 
 export const MOD = { alt: 1, ctrl: 2, meta: 4, shift: 8 };
 
@@ -52,7 +53,7 @@ function deriveKey(spec) {
 async function sendInput(use, method, params, dispatched) {
   let result;
   try {
-    result = await use.pipe.cdp(method, params, 8000);
+    result = await use.pipe.cdp(method, params, PROBE_FAST_MS);
   } catch (e) {
     return { error: { kind: "transport", evidence: { method, params, message: String((e && e.message) || e), dispatched } } };
   }

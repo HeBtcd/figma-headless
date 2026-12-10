@@ -8,6 +8,7 @@ import { findDocumentTab } from "./document-tab.mjs";
 import { ACTION_SETUP_EVAL, ACTION_API_READY, fireActionExpression, selectPageExpression } from "./verbs.mjs";
 import { evalOrThrow, retargetOrThrow, activateSurface, cdpOrThrow } from "./activation.mjs";
 import { drag as dragVerb } from "./input.mjs";
+import { BOOTSTRAP_EVAL_MS, DEFAULT_EVAL_MS, HEAVY_EVAL_MS, LOCK_TICK_MS, POLL_GAP_MS, PROBE_FAST_MS, READY_EVAL_MS, SETUP_EVAL_MS } from "./timing.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const note = (msg) => process.stderr.write(`act: ${msg}\n`);
@@ -118,8 +119,8 @@ async function main() {
   let lockTicks = 0;
   const lockHeartbeat = setInterval(() => {
     lockTicks += 1;
-    note(`waiting for the figma lock (${lockTicks * 15}s)`);
-  }, 15000);
+    note(`waiting for the figma lock (${lockTicks * (LOCK_TICK_MS / 1000)}s)`);
+  }, LOCK_TICK_MS);
   lockHeartbeat.unref();
 
   try {
@@ -137,29 +138,29 @@ async function main() {
               const doc = await findDocumentTab(pipe, fileKey);
               if (!doc) throw new Error(`no editor target for ${fileKey} yet`);
               if (pipe.targetUrl() !== doc.url) await retargetOrThrow(pipe, doc.targetId).catch(() => {});
-              verdict = await evalOrThrow(pipe, FIGMA_API_BOOTSTRAP, 20000);
-              ready = await evalOrThrow(pipe, FIGMA_API_READY, 10000);
+              verdict = await evalOrThrow(pipe, FIGMA_API_BOOTSTRAP, BOOTSTRAP_EVAL_MS);
+              ready = await evalOrThrow(pipe, FIGMA_API_READY, READY_EVAL_MS);
             } catch (e) {
               verdict = String((e && e.message) || e);
-              await sleep(2000);
+              await sleep(POLL_GAP_MS);
             }
           }
           if (!ready) throw new Error(`plugin API not ready (bootstrap said '${verdict}')`);
 
-          const apiSetup = await evalOrThrow(pipe, ACTION_SETUP_EVAL, 30000);
-          if (!(await evalOrThrow(pipe, ACTION_API_READY, 10000))) throw new Error("action API setup did not stick");
+          const apiSetup = await evalOrThrow(pipe, ACTION_SETUP_EVAL, SETUP_EVAL_MS);
+          if (!(await evalOrThrow(pipe, ACTION_API_READY, READY_EVAL_MS))) throw new Error("action API setup did not stick");
           note(`channel ${pipe.targetUrl()} · ${apiSetup.actions} actions`);
 
           if (pageName) {
-            const docNow = await evalOrThrow(pipe, selectPageExpression(pageName), 30000);
+            const docNow = await evalOrThrow(pipe, selectPageExpression(pageName), SETUP_EVAL_MS);
             if (docNow && docNow.found === false) throw new Error(`page "${pageName}" not found`);
             note(`current page ${docNow.page ? docNow.page.name : "?"}`);
           }
 
           if (downloadDir) {
             mkdirSync(downloadDir, { recursive: true });
-            await cdpOrThrow(pipe, "Page.enable", {}, 8000);
-            await cdpOrThrow(pipe, "Page.setDownloadBehavior", { behavior: "allow", downloadPath: downloadDir }, 8000);
+            await cdpOrThrow(pipe, "Page.enable", {}, PROBE_FAST_MS);
+            await cdpOrThrow(pipe, "Page.setDownloadBehavior", { behavior: "allow", downloadPath: downloadDir }, PROBE_FAST_MS);
             note(`downloads → ${downloadDir}`);
           }
 
@@ -178,7 +179,7 @@ async function main() {
             const started = Date.now();
             const result = await evalOrThrow(pipe,
               fireActionExpression({ action: run.action, args: run.args, settleMs }),
-              120000
+              HEAVY_EVAL_MS
             );
             runs.push(result);
             note(
@@ -219,14 +220,14 @@ async function main() {
 
           let thenResult;
           if (typeof options.then === "string") {
-            thenResult = await evalOrThrow(pipe, options.then, 60000);
+            thenResult = await evalOrThrow(pipe, options.then, DEFAULT_EVAL_MS);
             note(`--then → ${JSON.stringify(thenResult)?.slice(0, 120)}`);
           }
 
           if (shotPath) {
             let stable = false;
             for (let i = 0; i < 20 && !stable; i++) {
-              stable = await evalOrThrow(pipe, SCREENSHOT_READY, 8000);
+              stable = await evalOrThrow(pipe, SCREENSHOT_READY, PROBE_FAST_MS);
               if (!stable) await sleep(500);
             }
             await pipe.pageEnable().catch(() => {});

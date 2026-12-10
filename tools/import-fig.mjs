@@ -6,6 +6,7 @@ import { parseArgs as nodeParseArgs } from "node:util";
 import { openFigma, fileKeyFromUrl, findDefaultFigmaExe } from "./cdp-pipe.mjs";
 import { awaitDocumentTab, fileKeyOf } from "./document-tab.mjs";
 import { activateSurface, evalFacts, assertActivation, cdpOrThrow } from "./activation.mjs";
+import { NAVIGATE_MS, POLL_GAP_MS, PROBE_FAST_MS, SETUP_EVAL_MS } from "./timing.mjs";
 
 const BROWSER = /figma\.com\/files\//;
 
@@ -47,7 +48,7 @@ export async function activateFileBrowser(pipe, { timeoutMs = 15000, ttlMs = 300
     shellClick.attempted = true;
     try {
       await pipe.retarget(shell.targetId);
-      shellClick.facts = await evalFacts(pipe, `(()=>{ const b=document.getElementById('__FILE_BROWSER_TAB__'); if (!b) return 'no-tab-button'; b.click(); return 'clicked' })()`, 8000);
+      shellClick.facts = await evalFacts(pipe, `(()=>{ const b=document.getElementById('__FILE_BROWSER_TAB__'); if (!b) return 'no-tab-button'; b.click(); return 'clicked' })()`, PROBE_FAST_MS);
       await sleep(500);
     } catch (e) {
       shellClick.facts = { error: { kind: "transport", evidence: { message: String((e && e.message) || e) } } };
@@ -66,11 +67,11 @@ export async function activateFileBrowser(pipe, { timeoutMs = 15000, ttlMs = 300
   const minted = await activateSurface(pipe, targetNow.targetId, { surface: "browser", ttlMs });
   if (minted.error) return { error: { kind: minted.error.kind, evidence: { ...minted.error.evidence, shellClick } } };
   const token = minted;
-  await pipe.cdp("Page.enable", {}, 8000).catch((e) => e);
+  await pipe.cdp("Page.enable", {}, PROBE_FAST_MS).catch((e) => e);
   const deadline = Date.now() + timeoutMs;
   const probes = [];
   for (;;) {
-    const facts = await evalFacts(pipe, BROWSER_PROBE_EXTRA, 8000);
+    const facts = await evalFacts(pipe, BROWSER_PROBE_EXTRA, PROBE_FAST_MS);
     probes.push(facts);
     if (!facts.error && facts.result.value && facts.result.value.store) {
       return { token, target: targetNow, storeProbe: facts.result.value, storeProbeFacts: facts, activation: token.evidence, shellClick };
@@ -86,7 +87,7 @@ const stem = (figPath) => basename(figPath).replace(/\.fig$/i, "");
 
 async function fileBrowser(pipe, into, deadline) {
   const attempts = [];
-  for (; Date.now() < deadline; await sleep(2000)) {
+  for (; Date.now() < deadline; await sleep(POLL_GAP_MS)) {
     let pagesFact;
     try {
       pagesFact = await pipe.listPages();
@@ -110,19 +111,19 @@ async function fileBrowser(pipe, into, deadline) {
       attempts.push({ error: "activateTarget: " + String((e && e.message) || e) });
       continue;
     }
-    const activated = await activateFileBrowser(pipe, { timeoutMs: 15000 });
+    const activated = await activateFileBrowser(pipe);
     if (activated.error) {
       attempts.push({ error: "activateFileBrowser: " + activated.error.kind, evidence: activated.error.evidence });
       continue;
     }
     if (into && !(activated.activation.probe && activated.activation.probe.href.startsWith(into))) {
       try {
-        await cdpOrThrow(pipe, "Page.navigate", { url: into }, 15000);
+        await cdpOrThrow(pipe, "Page.navigate", { url: into }, NAVIGATE_MS);
       } catch (e) {
         attempts.push({ error: "navigate: " + String((e && e.message) || e) });
         continue;
       }
-      const reactivated = await activateFileBrowser(pipe, { timeoutMs: 15000 });
+      const reactivated = await activateFileBrowser(pipe);
       if (reactivated.error) {
         attempts.push({ error: "reactivate: " + reactivated.error.kind, evidence: reactivated.error.evidence });
         continue;
@@ -137,7 +138,7 @@ async function fileBrowser(pipe, into, deadline) {
 const storeKeys = (pipe) => evalFacts(pipe, `(()=>{
   const st = window.store && window.store.getState && window.store.getState();
   return st && st.fileByKey ? Object.keys(st.fileByKey) : null;
-})()`, 8000);
+})()`, PROBE_FAST_MS);
 
 const storeFresh = (pipe, before) => evalFacts(pipe, `(()=>{
   const st = window.store && window.store.getState && window.store.getState();
@@ -145,22 +146,22 @@ const storeFresh = (pipe, before) => evalFacts(pipe, `(()=>{
   return Object.values(st.fileByKey)
     .filter((f) => !${JSON.stringify(before)}.includes(f.key) && !f.trashed_at && !f.deleted_at)
     .map((f) => ({ key: f.key, name: f.name, url: f.url, edit_url: f.edit_url }));
-})()`, 8000);
+})()`, PROBE_FAST_MS);
 
 const listLinks = (pipe, title) => evalFacts(pipe, `(() => {
   const t = ${JSON.stringify(title)};
   return [...document.querySelectorAll('a[href*="/design/"],a[href*="/file/"]')]
     .map((a) => ({ name: (a.innerText || a.getAttribute('aria-label') || '').trim().replace(/\\s+/g, ' '), href: a.href }))
     .filter((l) => l.name.startsWith(t));
-})()`, 8000);
+})()`, PROBE_FAST_MS);
 
 const toasts = (pipe) => evalFacts(pipe, `(()=>[...document.querySelectorAll('[role=alert],[role=status],[role=dialog],[class*=toast],[class*=Toast]')]
-  .map((e) => (e.innerText || '').trim().replace(/\\s+/g, ' ')).filter(Boolean))()`, 8000);
+  .map((e) => (e.innerText || '').trim().replace(/\\s+/g, ' ')).filter(Boolean))()`, PROBE_FAST_MS);
 
 async function drop(token, figPath) {
   assertActivation(token);
   if (typeof figPath !== "string" || !figPath) throw new TypeError("drop: figPath must be a non-empty string");
-  const dims = await evalFacts(token.pipe, "({ w: innerWidth, h: innerHeight })", 8000);
+  const dims = await evalFacts(token.pipe, "({ w: innerWidth, h: innerHeight })", PROBE_FAST_MS);
   if (dims.error) return { error: dims.error };
   if (!dims.result.value || !(dims.result.value.w > 0) || !(dims.result.value.h > 0)) {
     return { error: { kind: "zero-viewport", evidence: { dimsFacts: dims } } };
@@ -171,7 +172,7 @@ async function drop(token, figPath) {
   for (const type of ["dragEnter", "dragOver", "drop"]) {
     let result;
     try {
-      result = await token.pipe.cdp("Input.dispatchDragEvent", { type, x, y, data }, 8000);
+      result = await token.pipe.cdp("Input.dispatchDragEvent", { type, x, y, data }, PROBE_FAST_MS);
     } catch (e) {
       return { error: { kind: "transport", evidence: { type, x, y, message: String((e && e.message) || e), dispatched } } };
     }
@@ -187,7 +188,7 @@ async function drop(token, figPath) {
 async function documentName(pipe) {
   const titles = [];
   for (let i = 0; i < 30; i++) {
-    const t = await evalFacts(pipe, "document.title", 8000);
+    const t = await evalFacts(pipe, "document.title", PROBE_FAST_MS);
     if (!t.error && typeof t.result.value === "string") {
       titles.push(t.result.value);
       if (!/^\s*figma\s*$/i.test(t.result.value)) {
@@ -231,9 +232,9 @@ export async function importFig(pipe, figPath, { into = null, timeoutMs = 180000
         lastCount = keysBefore.length;
       }
     }
-    await sleep(2000);
+    await sleep(POLL_GAP_MS);
   }
-  await sleep(2000);
+  await sleep(POLL_GAP_MS);
   const linksBeforeFacts = await listLinks(pipe, want);
   if (linksBeforeFacts.error) return { error: { kind: "links-before-failed", evidence: linksBeforeFacts.error } };
   if (!Array.isArray(linksBeforeFacts.result.value)) return { error: { kind: "malformed-links", evidence: { linksBeforeFacts } } };
@@ -243,7 +244,7 @@ export async function importFig(pipe, figPath, { into = null, timeoutMs = 180000
 
   let folder = null, done = false, link = null, lastToast = [], freshFile = null;
   const pollErrors = [];
-  for (; Date.now() < deadline && !(done && (link || freshFile)); await sleep(1500)) {
+  for (; Date.now() < deadline && !(done && (link || freshFile)); await sleep(POLL_GAP_MS)) {
     const toastFacts = await toasts(pipe);
     if (toastFacts.error) {
       pollErrors.push({ step: "toasts", kind: toastFacts.error.kind });
@@ -286,12 +287,12 @@ export async function importFig(pipe, figPath, { into = null, timeoutMs = 180000
 
   const href = link ? link.href : (freshFile.edit_url || freshFile.url || `https://www.figma.com/design/${freshFile.key}`);
   try {
-    await cdpOrThrow(pipe, "Page.navigate", { url: href }, 15000);
+    await cdpOrThrow(pipe, "Page.navigate", { url: href }, NAVIGATE_MS);
   } catch (e) {
     return { error: { kind: "navigate-failed", evidence: { href, message: String((e && e.message) || e) } } };
   }
   const key = fileKeyOf(href) || (freshFile && freshFile.key);
-  const tab = await awaitDocumentTab(pipe, key, { timeoutMs: Math.max(30000, deadline - Date.now()) });
+  const tab = await awaitDocumentTab(pipe, key, { timeoutMs: Math.max(SETUP_EVAL_MS, deadline - Date.now()) });
   if (!tab) return { error: { kind: "editor-tab-absent", evidence: { href, key } } };
   let retargeted;
   try {
