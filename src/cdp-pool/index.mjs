@@ -7,10 +7,7 @@ export {
   ensureInstance,
   connectInstance,
   stopInstance,
-  ensureDaemon,
-  connectDaemon,
-  stopDaemon,
-  probeDaemon,
+  probeInstance,
 } from './session.mjs';
 export {
   findDefaultChromiumExe,

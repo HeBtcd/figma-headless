@@ -2,13 +2,13 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import {
-  connectDaemon,
-  ensureDaemon,
+  connectInstance,
+  ensureInstance,
   findDefaultChromiumExe,
   findDefaultFigmaExe,
   listInstances,
-  probeDaemon,
-  stopDaemon,
+  probeInstance,
+  stopInstance,
   toFigmaDeepLink,
 } from './cdp-pipe.mjs';
 
@@ -46,7 +46,7 @@ export async function runDaemonCli(argv = process.argv.slice(2)) {
 
   if (opt.status) {
     const instances = listInstances({ rootDir });
-    const probed = await probeDaemon({ instanceId, rootDir, port });
+    const probed = await probeInstance({ instanceId, rootDir, port });
     return { ok: true, instanceId, probe: probed, instances };
   }
 
@@ -55,11 +55,11 @@ export async function runDaemonCli(argv = process.argv.slice(2)) {
       const instances = listInstances({ rootDir });
       const stopped = [];
       for (const rec of instances) {
-        stopped.push(await stopDaemon({ instanceId: rec.instanceId, rootDir }));
+        stopped.push(await stopInstance({ instanceId: rec.instanceId, rootDir }));
       }
       return { ok: true, stopped };
     }
-    const res = await stopDaemon({ instanceId, rootDir, port });
+    const res = await stopInstance({ instanceId, rootDir, port });
     return { ok: true, instanceId, stopped: res };
   }
 
@@ -70,10 +70,10 @@ export async function runDaemonCli(argv = process.argv.slice(2)) {
     throw new Error(`Executable not found for engine "${engine}"; pass --exe`);
   }
 
-  const existing = await probeDaemon({ instanceId, rootDir, port });
+  const existing = await probeInstance({ instanceId, rootDir, port });
   if (existing.ok && !opt.takeover) {
     if (opt.url) {
-      const pipe = await connectDaemon({ instanceId, rootDir, port: existing.port });
+      const pipe = await connectInstance({ instanceId, rootDir, port: existing.port });
       try {
         await pipe.openTab(engine === 'chromium' ? opt.url : toFigmaDeepLink(opt.url)).catch(() => {});
       } finally {
@@ -83,7 +83,7 @@ export async function runDaemonCli(argv = process.argv.slice(2)) {
     return { ...existing, mode: 'daemon', reused: true, instanceId };
   }
 
-  const res = await ensureDaemon({
+  const res = await ensureInstance({
     instanceId,
     engine,
     exe,
@@ -97,7 +97,7 @@ export async function runDaemonCli(argv = process.argv.slice(2)) {
     rootDir,
   });
   if (!res.ok) {
-    throw new Error(res.error?.message || 'ensureDaemon failed');
+    throw new Error(res.error?.message || 'ensureInstance failed');
   }
   return res;
 }

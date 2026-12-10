@@ -689,7 +689,7 @@ export async function openPipe(opts = {}) {
   }
 }
 
-export async function probeDaemon({
+export async function probeInstance({
   host = '127.0.0.1',
   port = null,
   instanceId = 'default',
@@ -728,7 +728,7 @@ export async function ensureInstance(opts = {}) {
     await stopInstance({ instanceId, rootDir, host, port: opts.port || null }).catch(() => {});
   }
 
-  const existing = await probeDaemon({
+  const existing = await probeInstance({
     host,
     port: opts.port || null,
     instanceId,
@@ -797,7 +797,7 @@ export async function ensureInstance(opts = {}) {
     }
     const rec = readInstanceRecord(instanceId, rootDir);
     if (rec?.port) {
-      const probed = await probeDaemon({ host, port: rec.port, instanceId, rootDir, timeoutMs: 1500 });
+      const probed = await probeInstance({ host, port: rec.port, instanceId, rootDir, timeoutMs: 1500 });
       if (probed.ok) {
         if (!opts.url || engine !== 'chromium' || (probed.targetUrl && probed.targetUrl !== 'about:blank')) {
           return {
@@ -910,9 +910,3 @@ export async function openSession(opts = {}) {
   }
   return connectInstance({ ...opts, host: ensured.host, port: ensured.port, reused: Boolean(ensured.reused) });
 }
-
-export {
-  ensureInstance as ensureDaemon,
-  connectInstance as connectDaemon,
-  stopInstance as stopDaemon,
-};

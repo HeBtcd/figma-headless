@@ -1,15 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { ensureDaemon, openFigma, openPipe, probeDaemon, stopDaemon } from '../tools/cdp-pipe.mjs';
+import { ensureInstance, openFigma, openPipe, probeInstance, stopInstance } from '../tools/cdp-pipe.mjs';
 
 test('cdp pipe exposes the persistent daemon lifecycle surface', () => {
-  for (const fn of [ensureDaemon, openFigma, openPipe, probeDaemon, stopDaemon]) {
+  for (const fn of [ensureInstance, openFigma, openPipe, probeInstance, stopInstance]) {
     assert.equal(typeof fn, 'function');
   }
 });
 
-test('probeDaemon accepts only the figma-headless daemon health contract', async () => {
+test('probeInstance accepts only the figma-headless daemon health contract', async () => {
   const server = http.createServer((req, res) => {
     if (req.url === '/health') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -30,7 +30,7 @@ test('probeDaemon accepts only the figma-headless daemon health contract', async
   await new Promise((resolveListen) => server.listen(0, '127.0.0.1', resolveListen));
   const { port } = server.address();
   try {
-    const probe = await probeDaemon({ host: '127.0.0.1', port, timeoutMs: 1000 });
+    const probe = await probeInstance({ host: '127.0.0.1', port, timeoutMs: 1000 });
     assert.equal(probe.ok, true);
     assert.equal(probe.service, 'figma-headless-daemon');
     assert.equal(probe.fileKey, 'abc123');

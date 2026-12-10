@@ -6,10 +6,10 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   openPipe as openPoolPipe,
   openSession as openPoolSession,
-  ensureDaemon as ensurePoolDaemon,
-  stopDaemon as stopPoolDaemon,
-  probeDaemon as probePoolDaemon,
-  connectDaemon as connectPoolDaemon,
+  ensureInstance as ensurePoolInstance,
+  stopInstance as stopPoolInstance,
+  probeInstance as probePoolInstance,
+  connectInstance as connectPoolInstance,
   listInstances as listPoolInstances,
   instancesRootDir,
   findDefaultChromiumExe as findPoolChromiumExe,
@@ -95,18 +95,23 @@ function figmaKeyFromOpts(opts) {
   return opts?.fileKey ?? opts?.targetKey ?? opts?.key ?? null;
 }
 
+function projectFileKey(obj) {
+  if (!obj || typeof obj !== 'object') return obj;
+  const { targetKey, ...rest } = obj;
+  return { ...rest, fileKey: obj.fileKey ?? targetKey ?? fileKeyFromUrl(obj.url) };
+}
+
 function adaptPipe(pipe) {
   if (!pipe) return pipe;
-  const wrapTabResult = (rt) => (rt && typeof rt === 'object' ? { ...rt, fileKey: rt.fileKey ?? rt.targetKey ?? fileKeyFromUrl(rt.url) } : rt);
+  const wrapTabResult = projectFileKey;
   return {
     ...pipe,
     fileKey: (opts = null) => pipe.targetKey?.(opts) ?? fileKeyFromUrl(pipe.targetUrl?.(opts)),
     listSessions() {
       const res = pipe.listSessions();
-      const mapSessions = (r) => ({
-        ...r,
-        sessions: (r?.sessions || []).map((s) => ({ ...s, fileKey: s.fileKey ?? s.targetKey ?? fileKeyFromUrl(s.url) })),
-      });
+      const mapSessions = (r) => (r && typeof r === 'object'
+        ? { ...r, sessions: (r.sessions || []).map(projectFileKey) }
+        : r);
       return res && typeof res.then === 'function' ? res.then(mapSessions) : mapSessions(res);
     },
     async attachTab(targetId = null, tabOpts = {}) {
@@ -142,28 +147,31 @@ export async function openPipe(opts = {}) {
   return adaptPipe(await openPoolPipe(figmaSurfaceOpts(opts)));
 }
 
-export async function probeDaemon(opts = {}) {
-  const res = await probePoolDaemon({ ...opts, expectedService: 'figma-headless-daemon' });
+export async function probeInstance(opts = {}) {
+  const res = await probePoolInstance({ ...opts, expectedService: 'figma-headless-daemon' });
   if (!res.ok) return res;
+  const { targetKey, ...rest } = res;
   return {
-    ...res,
+    ...rest,
     figmaPid: res.figmaPid ?? res.browserPid ?? null,
-    fileKey: res.fileKey ?? res.targetKey ?? fileKeyFromUrl(res.targetUrl),
+    fileKey: res.fileKey ?? targetKey ?? fileKeyFromUrl(res.targetUrl),
   };
 }
 
-export async function ensureDaemon(opts = {}) {
-  const res = await ensurePoolDaemon(figmaSurfaceOpts(opts));
+export async function ensureInstance(opts = {}) {
+  const res = await ensurePoolInstance(figmaSurfaceOpts(opts));
   return { ...res, figmaPid: res.browserPid ?? null };
 }
 
-export async function connectDaemon(opts = {}) {
-  const res = await connectPoolDaemon(figmaSurfaceOpts(opts));
+export async function connectInstance(instanceIdOrOpts = 'default') {
+  const opts = typeof instanceIdOrOpts === 'string' ? { instanceId: instanceIdOrOpts } : instanceIdOrOpts;
+  const res = await connectPoolInstance(figmaSurfaceOpts(opts));
   return adaptPipe(res);
 }
 
-export async function stopDaemon(opts = {}) {
-  return stopPoolDaemon(figmaSurfaceOpts(opts));
+export async function stopInstance(instanceIdOrOpts = 'default') {
+  const opts = typeof instanceIdOrOpts === 'string' ? { instanceId: instanceIdOrOpts } : instanceIdOrOpts;
+  return stopPoolInstance(figmaSurfaceOpts(opts));
 }
 
 function httpsFormOfFigmaUrl(url) {
@@ -187,20 +195,6 @@ export async function openFigma(opts = {}) {
     }
   }
   return pipe;
-}
-
-export async function ensureInstance(opts = {}) {
-  return ensureDaemon(opts);
-}
-
-export async function connectInstance(instanceIdOrOpts = 'default') {
-  const opts = typeof instanceIdOrOpts === 'string' ? { instanceId: instanceIdOrOpts } : instanceIdOrOpts;
-  return connectDaemon(opts);
-}
-
-export async function stopInstance(instanceIdOrOpts = 'default') {
-  const opts = typeof instanceIdOrOpts === 'string' ? { instanceId: instanceIdOrOpts } : instanceIdOrOpts;
-  return stopDaemon(opts);
 }
 
 export function listInstances(opts = {}) {
