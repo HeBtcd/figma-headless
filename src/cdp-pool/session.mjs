@@ -515,6 +515,9 @@ async function buildPlaywrightPipeApi({
       }
       if (!entry) return { ok: false, error: { message: 'failed to track newly opened Playwright page' } };
       activeTargetId = entry.targetId;
+      if (tabOpts.activate === true) {
+        await browserSession.send('Target.activateTarget', { targetId: entry.targetId });
+      }
       const finalUrl = page.url();
       return {
         ok: true,
