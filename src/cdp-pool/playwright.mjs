@@ -32,7 +32,7 @@ export async function connectSignedElectron({
 } = {}) {
   const bridge = await openPipeWsBridge({ exe, args, env, windowsHide });
   try {
-    const browser = await chromium.connectOverCDP(bridge.httpEndpoint, { timeout: timeoutMs });
+    const browser = await chromium.connectOverCDP(bridge.httpEndpoint, { timeout: timeoutMs, noDefaults: true });
     return {
       browser,
       bridge,

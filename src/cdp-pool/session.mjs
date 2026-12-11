@@ -25,7 +25,6 @@ function defaultKeyFromOpts(opts) {
   return opts?.targetKey ?? opts?.fileKey ?? opts?.key ?? null;
 }
 
-
 function withTimeout(promise, timeoutMs, label) {
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return promise;
   let timer = null;
@@ -648,7 +647,7 @@ export async function openPipe(opts = {}) {
         throw new Error(cookieRes.error?.message || 'Storage.setCookies failed');
       }
     }
-    const browser = await chromium.connectOverCDP(bridge.httpEndpoint, { timeout: opts.timeoutMs ?? 20000 });
+    const browser = await chromium.connectOverCDP(bridge.httpEndpoint, { timeout: opts.timeoutMs ?? 20000, noDefaults: true });
     return await buildPlaywrightPipeApi({
       browser,
       wsEndpoint: bridge.wsEndpoint,
@@ -817,7 +816,7 @@ export async function connectInstance(instanceIdOrOpts = 'default', maybeOpts = 
   }
   const httpEndpoint = `http://${host}:${port}`;
   const wsEndpoint = `ws://${host}:${port}/devtools/browser`;
-  const browser = await chromium.connectOverCDP(httpEndpoint, { timeout: opts.timeoutMs ?? 15000 });
+  const browser = await chromium.connectOverCDP(httpEndpoint, { timeout: opts.timeoutMs ?? 15000, noDefaults: true });
   const pages = browser.contexts().flatMap((c) => c.pages());
   await Promise.all(pages.map((p) => p.waitForLoadState('domcontentloaded').catch(() => {})));
   return buildPlaywrightPipeApi({
