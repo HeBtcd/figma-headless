@@ -196,7 +196,18 @@ function prepareLaunchConfig(opts, { engine, instanceId, defaultUserDataDir }) {
       throw new Error(`profileSource directory not found: ${opts.profileSource}`);
     }
   }
-  const cookies = validateAndLoadCookies(opts.cookiesPath);
+  let cookies;
+  if (opts.cookies !== undefined && opts.cookies !== null) {
+    if (opts.cookiesPath !== undefined && opts.cookiesPath !== null) {
+      throw new Error('cookies and cookiesPath are mutually exclusive');
+    }
+    if (!Array.isArray(opts.cookies)) {
+      throw new TypeError('cookies must be an array');
+    }
+    cookies = opts.cookies;
+  } else {
+    cookies = validateAndLoadCookies(opts.cookiesPath);
+  }
 
   const args = ['--remote-debugging-pipe'];
   let windowsHide = Boolean(opts.windowsHide);
@@ -215,8 +226,8 @@ function prepareLaunchConfig(opts, { engine, instanceId, defaultUserDataDir }) {
       : (opts.headless === true || opts.headless === 'new');
     if (wantsHeadless) args.push('--headless=new');
     if (opts.windowsHide === undefined) windowsHide = wantsHeadless;
+    if (opts.gpu !== true) args.push('--disable-gpu');
     args.push(
-      '--disable-gpu',
       '--disable-crash-reporter',
       '--disable-background-networking',
       '--disable-component-update',
@@ -607,6 +618,41 @@ async function buildPlaywrightPipeApi({
         }
       });
       return { ok: true };
+    },
+    async getCookies({ urls } = {}) {
+      try {
+        if (Array.isArray(urls) && urls.length > 0) {
+          const r = await this.cdp('Network.getCookies', { urls });
+          if (!r?.ok) return r;
+          return { ok: true, cookies: Array.isArray(r.result?.cookies) ? r.result.cookies : [] };
+        }
+        const res = await withTimeout(browserSession.send('Storage.getCookies'), 5000, 'Storage.getCookies');
+        return { ok: true, cookies: Array.isArray(res?.cookies) ? res.cookies : [] };
+      } catch (err) {
+        return { ok: false, error: { message: err?.message || String(err) } };
+      }
+    },
+    async getMetrics(opts = {}) {
+      try {
+        const rec = await resolveTarget(opts);
+        if (!rec) return { ok: false, error: { message: 'no active page target' } };
+        await withTimeout(rec.cdpSession.send('Performance.enable'), 5000, 'Performance.enable').catch(() => {});
+        const res = await withTimeout(rec.cdpSession.send('Performance.getMetrics'), 5000, 'Performance.getMetrics');
+        const raw = {};
+        for (const m of res?.metrics || []) {
+          raw[m.name] = m.value;
+        }
+        return {
+          ok: true,
+          jsHeapUsedMB: Number.isFinite(raw.JSHeapUsedSize) ? Math.round((raw.JSHeapUsedSize / (1024 * 1024)) * 100) / 100 : null,
+          jsHeapTotalMB: Number.isFinite(raw.JSHeapTotalSize) ? Math.round((raw.JSHeapTotalSize / (1024 * 1024)) * 100) / 100 : null,
+          nodes: raw.Nodes ?? null,
+          documents: raw.Documents ?? null,
+          raw,
+        };
+      } catch (err) {
+        return { ok: false, error: { message: err?.message || String(err) } };
+      }
     },
     async close() {
       if (closed) return;

@@ -13,7 +13,13 @@ import {
   listInstances as listPoolInstances,
   instancesRootDir,
   findDefaultChromiumExe as findPoolChromiumExe,
+  createPoolExecutor,
+  runPool,
+  getProcessMemoryMb,
+  runOptimisticBatch,
 } from '../src/cdp-pool/index.mjs';
+
+export { createPoolExecutor, runPool, getProcessMemoryMb, runOptimisticBatch };
 
 export function figmaInstancesRootDir(overrideDir = null) {
   return instancesRootDir(overrideDir);
@@ -199,6 +205,124 @@ export async function openFigma(opts = {}) {
 
 export function listInstances(opts = {}) {
   return listPoolInstances({ rootDir: figmaInstancesRootDir(opts.rootDir ?? null) });
+}
+
+export async function exportAuthCookies(pipe, { domain = 'figma.com' } = {}) {
+  if (!pipe || typeof pipe.getCookies !== 'function') {
+    throw new TypeError('pipe.getCookies is required');
+  }
+  const res = await pipe.getCookies();
+  if (!res?.ok || !Array.isArray(res.cookies)) {
+    throw new Error(res?.error?.message || 'getCookies failed');
+  }
+  const suffix = String(domain || '').toLowerCase().replace(/^\./, '');
+  if (!suffix) return res.cookies;
+  return res.cookies.filter((c) => {
+    const d = String(c?.domain || '').toLowerCase().replace(/^\./, '');
+    return d === suffix || d.endsWith(`.${suffix}`);
+  });
+}
+
+async function waitForFigmaApi(pipe, wantKey, { timeoutMs = 60000, pollMs = 500 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  let lastErr = null;
+  while (Date.now() < deadline) {
+    try {
+      const listed = await pipe.listPages();
+      const pages = Array.isArray(listed?.pages) ? listed.pages : [];
+      const tab = wantKey
+        ? pages.find((p) => typeof p.url === 'string' && p.url.includes(wantKey))
+        : pages.find((p) => /figma\.com\/(?:design|file)\//.test(p.url || ''));
+      if (tab && pipe.targetUrl() !== tab.url) {
+        await pipe.retarget(tab.targetId);
+      }
+      if (tab) {
+        await pipe.evaluate(FIGMA_API_BOOTSTRAP, 20000);
+        const ready = await pipe.evaluate(FIGMA_API_READY, 10000);
+        if (ready?.ok && ready.result?.value === true) return true;
+      }
+    } catch (err) {
+      lastErr = err;
+    }
+    await new Promise((r) => setTimeout(r, pollMs));
+  }
+  throw new Error(lastErr?.message || `Figma API not ready within ${timeoutMs}ms`);
+}
+
+export function createFigmaPool({
+  workers,
+  onReady,
+  readyTimeoutMs = 60000,
+  readyPollMs = 500,
+  ...rest
+} = {}) {
+  return createPoolExecutor({
+    ...rest,
+    workers,
+    openWorker: async (spec) => {
+      const pipe = await openFigma({
+        engine: spec.engine || 'chromium',
+        instanceId: spec.instanceId,
+        url: spec.url,
+        ...(spec.cookies !== undefined ? { cookies: spec.cookies } : {}),
+        ...(spec.cookiesPath !== undefined ? { cookiesPath: spec.cookiesPath } : {}),
+        ...(spec.profileSource !== undefined ? { profileSource: spec.profileSource } : {}),
+        ...(spec.gpu !== undefined ? { gpu: spec.gpu } : {}),
+        ...(spec.headless !== undefined ? { headless: spec.headless } : {}),
+        ...(spec.rootDir !== undefined ? { rootDir: spec.rootDir } : {}),
+        ...(spec.exe !== undefined ? { exe: spec.exe } : {}),
+        ...(spec.port !== undefined ? { port: spec.port } : {}),
+      });
+      try {
+        const wantKey = spec.fileKey || fileKeyFromUrl(spec.url);
+        await waitForFigmaApi(pipe, wantKey, { timeoutMs: readyTimeoutMs, pollMs: readyPollMs });
+        if (typeof spec.onReady === 'function') {
+          await spec.onReady(pipe, spec);
+        } else if (typeof onReady === 'function') {
+          await onReady(pipe, spec);
+        }
+        return { pipe, spec };
+      } catch (err) {
+        await pipe.close().catch(() => {});
+        throw err;
+      }
+    },
+    recycleWorker: async (handle) => {
+      const spec = handle.spec;
+      const wantKey = spec.fileKey || fileKeyFromUrl(spec.url);
+      const reloaded = await handle.pipe?.cdp?.('Page.reload', {}).catch(() => null);
+      if (reloaded?.ok) {
+        await waitForFigmaApi(handle.pipe, wantKey, { timeoutMs: readyTimeoutMs, pollMs: readyPollMs });
+        if (typeof spec.onReady === 'function') {
+          await spec.onReady(handle.pipe, spec);
+        } else if (typeof onReady === 'function') {
+          await onReady(handle.pipe, spec);
+        }
+        return handle;
+      }
+      await handle.pipe?.close?.().catch(() => {});
+      const pipe = await openFigma({
+        engine: spec.engine || 'chromium',
+        instanceId: spec.instanceId,
+        url: spec.url,
+        ...(spec.cookies !== undefined ? { cookies: spec.cookies } : {}),
+        ...(spec.cookiesPath !== undefined ? { cookiesPath: spec.cookiesPath } : {}),
+        ...(spec.profileSource !== undefined ? { profileSource: spec.profileSource } : {}),
+        ...(spec.gpu !== undefined ? { gpu: spec.gpu } : {}),
+        ...(spec.headless !== undefined ? { headless: spec.headless } : {}),
+        ...(spec.rootDir !== undefined ? { rootDir: spec.rootDir } : {}),
+        ...(spec.exe !== undefined ? { exe: spec.exe } : {}),
+        ...(spec.port !== undefined ? { port: spec.port } : {}),
+      });
+      await waitForFigmaApi(pipe, wantKey, { timeoutMs: readyTimeoutMs, pollMs: readyPollMs });
+      if (typeof spec.onReady === 'function') {
+        await spec.onReady(pipe, spec);
+      } else if (typeof onReady === 'function') {
+        await onReady(pipe, spec);
+      }
+      return { pipe, spec };
+    },
+  });
 }
 
 export const FIGMA_API_BOOTSTRAP = `(function() {

@@ -20,3 +20,5 @@ export {
   writeInstanceRecord,
   listInstances,
 } from './registry.mjs';
+export { getProcessMemoryMb, createPoolExecutor, runPool } from './pool-executor.mjs';
+export { runOptimisticBatch } from './transaction.mjs';

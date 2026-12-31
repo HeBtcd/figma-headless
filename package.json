@@ -17,6 +17,8 @@
     "./tools/*": "./tools/*",
     "./cdp-pool": "./src/cdp-pool/index.mjs",
     "./cdp-pool/daemon": "./src/cdp-pool/daemon.mjs",
+    "./pool": "./src/cdp-pool/pool-executor.mjs",
+    "./transaction": "./src/cdp-pool/transaction.mjs",
     "./playwright": "./src/cdp-pool/playwright.mjs",
     "./pipe-ws-bridge": "./src/cdp-pool/pipe-ws-bridge.mjs"
   },
